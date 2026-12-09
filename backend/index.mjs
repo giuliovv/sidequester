@@ -13,6 +13,7 @@ const app = initializeApp({ credential: applicationDefault(), projectId: 'sidequ
 const db = getFirestore(app);
 const SITE = 'https://sidequester.aws.giuliovaccari.it';
 
+// NB: never answer 403 here: CloudFront's SPA error mapping turns origin 403s into index.html (200), which would hide the error.
 export class ApiError extends Error {
   constructor(status, code, message) { super(message); this.status = status; this.code = code; }
 }
@@ -140,10 +141,10 @@ async function notify(auth, data) {
   const status = m.status;
   let to; let body;
   if (status === 'sent') {
-    if (auth.uid !== m.fromUid) throw new ApiError(403, 'permission-denied', 'Only the sender can announce a new mission.');
+    if (auth.uid !== m.fromUid) throw new ApiError(409, 'permission-denied', 'Only the sender can announce a new mission.');
     to = m.toUid; body = `${await nameOf(m.fromUid)} sent you a mission`;
   } else if (['started', 'done', 'declined'].includes(status)) {
-    if (auth.uid !== m.toUid) throw new ApiError(403, 'permission-denied', 'Only the recipient can report progress.');
+    if (auth.uid !== m.toUid) throw new ApiError(409, 'permission-denied', 'Only the recipient can report progress.');
     const name = await nameOf(m.toUid);
     to = m.fromUid;
     body = status === 'started' ? `${name} started: ${m.title}` : status === 'done' ? `${name} finished: ${m.title}` : `${name} can't do this one`;
