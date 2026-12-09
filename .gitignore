@@ -1,3 +1,4 @@
 node_modules/
 dist/
+infra/cdk.out/
 .DS_Store

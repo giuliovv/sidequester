@@ -22,12 +22,11 @@ The look is an original neon coastal-game aesthetic. It does not use GTA assets 
 
 ## Deploy
 
-Deployment is pending. Do not upload `dist/` directly to S3 or invalidate CloudFront as a deployment method. The shared `StaticSite-test` CloudFormation stack owns bucket `test-854656252703` and distribution `E2KCMPC4W0LXDC` in `us-east-1`. Its `Custom::CDKBucketDeployment` has `Prune: true`, so manually uploaded files may disappear on the next stack update.
+The `Sidequester` CDK stack owns its private S3 bucket, CloudFront distribution, and Route 53 records. It uses the existing `aws.giuliovaccari.it` delegated zone and wildcard certificate. Deploy only through CloudFormation/CDK, never by uploading files manually:
 
-Integrate this app into the source of that shared CFN/CDK stack, not a separate Sidequester stack:
+```bash
+npm ci && npm run build
+cd infra && npm ci && npm run deploy
+```
 
-1. Build with `npm ci && npm run build` (Vite's base is `/sidequester/`).
-2. Include `dist/index.html` and `dist/assets/` under `sidequester/` in the shared stack's deployment asset, alongside its existing files. Preserve the existing root site.
-3. Deploy the updated shared stack through its normal CloudFormation pipeline. The resulting URL is `https://dgnp2tle11eu3.cloudfront.net/sidequester/index.html`.
-
-The shared stack source is not present in this repository, and this EC2 role cannot create CloudFormation changesets. Until the owning repository/pipeline is identified and updated, Sidequester is not live.
+The URL is `https://sidequester.aws.giuliovaccari.it`. To remove all resources, run `npm run destroy` from `infra/` and review the CDK confirmation. The shared `StaticSite-test` stack is not touched.

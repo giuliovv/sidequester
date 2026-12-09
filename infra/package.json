@@ -1,0 +1,17 @@
+{
+  "name": "sidequester-infra",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "synth": "cdk synth Sidequester",
+    "deploy": "cdk deploy Sidequester --require-approval never",
+    "destroy": "cdk destroy Sidequester"
+  },
+  "dependencies": {
+    "aws-cdk-lib": "^2.230.0",
+    "constructs": "^10.4.2"
+  },
+  "devDependencies": {
+    "aws-cdk": "^2.1020.2"
+  }
+}
