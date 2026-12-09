@@ -58,6 +58,7 @@ let syncError = '';
 let sendingError = false;
 let outboxBusy = false;
 let completedOpen = false;
+let authReady = false;
 
 function partner(): { uid: string; name: string } | null {
   if (!user || !pair) return null;
@@ -127,7 +128,11 @@ function subscribeProfile(uid: string): void {
       if (pairId) { unsubs.slice(1).forEach(stop => stop()); unsubs.length = 1; owned = []; incoming = []; pair = null; }
       pairId = profile.pairId;
       if (pairId) {
-        unsubs.push(onSnapshot(doc(db, 'pairs', pairId), pairSnap => { pair = pairSnap.data() as Pair; render(); }, onSyncError));
+        unsubs.push(onSnapshot(doc(db, 'pairs', pairId), pairSnap => {
+          pair = pairSnap.exists() ? pairSnap.data() as Pair : null;
+          if (pair?.status === 'active' && (screen === 'invite' || screen === 'accept')) screen = 'home';
+          render();
+        }, onSyncError));
         subscribeMissions(uid);
       }
     }
@@ -172,9 +177,12 @@ function hero(extra = ''): string {
 }
 function button(label: string, action: string, secondary = false): string { return `<button class="button ${secondary ? 'secondary' : ''}" data-action="${action}">${label}</button>`; }
 function authButton(): string { return user ? '' : button('Continue with Google', 'sign-in'); }
+function loadingView(): string {
+  return `<div class="standalone"><div class="page-body" role="status" aria-live="polite"><h1>GETTING YOUR MISSIONS</h1><p>${esc(syncError || 'Connecting you and your person…')}</p></div></div>`;
+}
 function inviteView(): string {
   if (!user) return `<div class="standalone">${hero('invite-hero')}<div class="page-body"><h1>WHO ARE YOU SENDING MISSIONS TO?</h1><p>Invite one person. Once they join, missions go straight to them.</p>${authButton()}</div></div>`;
-  if (pairId) { screen = 'home'; return homeView(); }
+  if (pairId) { screen = 'home'; return partner() ? homeView() : loadingView(); }
   const invite = createdInvite;
   return `<div class="standalone">${hero('invite-hero')}<div class="page-body"><h1>WHO ARE YOU SENDING MISSIONS TO?</h1><p>Invite one person. Once they join, missions go straight to them.</p><label>What do you call them?<input id="invitee-name" maxlength="60" value="${esc(invite?.label || '')}" placeholder="Their name"></label>${invite ? `<div class="invitation"><small>Your invite link</small><strong>${esc(location.origin + '/#pair=' + invite.code)}</strong><div class="button-row">${button('Copy link', 'copy-invite', true)}${button('Send invite', 'share-invite')}</div></div><p class="wait"><span class="diamond">◆</span> Waiting for ${esc(invite.label)} to join.<br><span>The link works once and expires in 48 hours.</span></p>` : button('Create invite', 'create-invite')}</div></div>`;
 }
@@ -199,7 +207,7 @@ function homeView(): string {
   const forYou = active.filter(m => m.toUid === user?.uid);
   const sent = active.filter(m => m.fromUid === user?.uid);
   const completed = missions.filter(m => m.status === 'done' || m.status === 'declined');
-  if (!p) return inviteView();
+  if (!p) return pairId ? loadingView() : inviteView();
   return `<div class="home-layout"><div class="home-pane"><header class="pair-header"><span class="avatars"><i>${initials(profile?.displayName || 'You')}</i><i>${initials(p.name)}</i></span><span>Paired with ${esc(first(p.name))}</span><button class="round" data-action="settings" aria-label="Manage pairing">⚙</button></header><div class="home-map">${hero('home-hero')}</div><div class="home-content"><h1>MISSIONS</h1>${syncError ? `<p class="warning">${esc(syncError)}</p>` : ''}${outbox().length ? `<p class="warning">${outbox().length} mission${outbox().length === 1 ? '' : 's'} waiting to send. ${button('Try again', 'retry-outbox', true)}</p>` : ''}<section><h2>FOR YOU</h2>${forYou.length ? forYou.map(missionRow).join('') : `<div class="empty-mini"><strong>Nothing waiting</strong><p>When ${esc(first(p.name))} sends a mission, it lands here. Until then, you could send one back.</p></div>`}</section><section><h2>SENT BY YOU</h2>${sent.length ? sent.map(missionRow).join('') : '<p class="empty-line">No missions sent yet.</p>'}</section><details class="completed" ${completedOpen ? 'open' : ''}><summary>Completed <span>${completed.length}</span></summary>${completed.map(missionRow).join('') || '<p>Nothing completed yet.</p>'}</details></div><div class="sticky-cta">${button(`NEW MISSION FOR ${esc(first(p.name).toUpperCase())}`, 'compose')}</div></div><div class="desktop-map">${hero('desktop-hero')}<div class="desktop-prompt">Select a mission to see its details.</div></div></div>`;
 }
 function composeView(): string {
@@ -254,6 +262,10 @@ function pickerView(): string {
 }
 function render(): void {
   if (map) { map.remove(); map = null; }
+  if (!authReady || (user && !profile) || (pairId && !pair)) {
+    app.innerHTML = `${loadingView()}<div id="toast" class="toast" role="status" aria-live="polite"></div>`;
+    return;
+  }
   if (screen === 'home' && !pairId && !inviteCode) screen = 'invite';
   const content = screen === 'invite' ? inviteView() : screen === 'accept' ? acceptView() : screen === 'compose' ? composeView() : screen === 'received' || screen === 'detail' ? detailView() : screen === 'complete' ? completeView() : screen === 'settings' ? settingsView() : screen === 'pick-place' ? pickerView() : homeView();
   app.innerHTML = `${content}<div id="toast" class="toast" role="status" aria-live="polite"></div>`;
@@ -376,6 +388,7 @@ app.addEventListener('click', event => { const target = (event.target as HTMLEle
 app.addEventListener('input', event => { const input = event.target as HTMLInputElement | HTMLTextAreaElement; if (input.id === 'mission-title') draft.title = input.value; if (input.id === 'mission-note') draft.note = input.value; });
 app.addEventListener('toggle', event => { if (event.target instanceof HTMLDetailsElement) completedOpen = event.target.open; }, true);
 onAuthStateChanged(auth, current => {
+  authReady = true;
   stopListeners(); user = current; profile = null; syncError = '';
   loadCreatedInvite();
   if (current) subscribeProfile(current.uid);
