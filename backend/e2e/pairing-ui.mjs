@@ -17,7 +17,7 @@ try {
   await pairRef.set({ members: uids, names: Object.fromEntries(uids.map((uid, i) => [uid, `UI Tester ${i + 1}`])), status: 'active', createdAt: new Date() });
   const tokens = await Promise.all(uids.map(uid => auth.createCustomToken(uid)));
   const child = spawn('python3', [new URL('./pairing-ui.py', import.meta.url).pathname], { stdio: ['pipe', 'inherit', 'inherit'] });
-  child.stdin.end(JSON.stringify({ tokens, url: process.env.UI_TEST_URL || 'http://localhost:5184', chromium: process.env.CHROMIUM_PATH || '/home/ubuntu/.cache/ms-playwright/chromium_headless_shell-1228/chrome-linux/headless_shell' }));
+  child.stdin.end(JSON.stringify({ tokens, recovery: process.env.TEST_SYNC_RECOVERY === '1', url: process.env.UI_TEST_URL || 'http://localhost:5184', chromium: process.env.CHROMIUM_PATH || '/home/ubuntu/.cache/ms-playwright/chromium_headless_shell-1228/chrome-linux/headless_shell' }));
   const code = await new Promise(resolve => child.on('exit', resolve));
   if (code !== 0) process.exitCode = 1;
 } finally {

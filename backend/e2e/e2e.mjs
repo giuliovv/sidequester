@@ -23,6 +23,9 @@ let pairId, missionId = 'e2e-mission-1';
 try {
   const [ta, tb] = [await idToken(uids[0]), await idToken(uids[1])];
   check('got ID tokens', !!ta && !!tb);
+  check('authenticated sync diagnostic accepted', (await call('reportSyncError', ta, { scope: 'incoming', code: 'permission-denied', version: 'e2e-test' })).status === 200);
+  check('invalid diagnostic scope rejected', (await call('reportSyncError', ta, { scope: 'arbitrary', code: 'permission-denied', version: 'e2e-test' })).status === 400);
+  check('sync diagnostic requires login', (await call('reportSyncError', null, { scope: 'incoming', code: 'permission-denied', version: 'e2e-test' })).status === 401);
   const tc = await idToken(uids[2]);
   let r = await call('createInvite', ta, { inviteeLabel: 'Bob', displayName: 'Alice Test' });
   const revokedCode = r.json.data?.code;

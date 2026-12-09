@@ -25,6 +25,8 @@ Pairing, invites, account upgrades, and push run in **one AWS Lambda**, `sideque
 
 `users`, `pairs`, `invites`, and `missions` hold the state; only pair members can read their missions. Membership changes go through the API. Queries include the active pair ID. Real-time listeners update both screens; Firestore persistence and a local outbox handle offline sends. Stable mission IDs prevent duplicate documents on retry. Legacy claim-link rules remain temporarily.
 
+Sync errors identify access, session, offline, or quota problems. Reconnect refreshes the session, restarts Firestore networking, and recreates stopped listeners; returning online or reopening the tab also retries failed listeners. Old account/pair callbacks are ignored, and each listener clears only its own error. `/api/reportSyncError` records authenticated, deduplicated client diagnostics in the existing Lambda logs (UID, listener, error code, client version; no mission text or tokens).
+
 Maps use Leaflet/OpenStreetMap, default to London, and offer optional browser location. Walking time is a straight-line estimate; Open in Maps opens real directions. No Rockstar assets are used.
 
 ## Notifications
@@ -43,7 +45,9 @@ node backend/e2e/e2e.mjs
 
 The rules suite uses Google's non-publishing test API. The upgrade test mocks verified Auth identities and exercises real Firestore transactions. `e2e.mjs` targets the deployed API. Tests create temporary data and clean it up.
 
-For browser tests, start `node backend/e2e/ui-server.mjs` (local Vite/API against real Firebase), then run `node backend/e2e/guest-ui.mjs` and `node backend/e2e/pairing-ui.mjs`. These require Python Playwright/Chromium; `CHROMIUM_PATH` can override the EC2 browser path. Guest tests exercise real anonymous authentication and security rules. The separate pairing browser test stubs push only.
+For browser tests, start `node backend/e2e/ui-server.mjs` (local Vite/API against real Firebase), then run `node backend/e2e/guest-ui.mjs` and `node backend/e2e/pairing-ui.mjs`. These require Python Playwright/Chromium; `CHROMIUM_PATH` can override the EC2 browser path. Guest tests exercise real anonymous authentication and security rules.
+
+`TEST_SYNC_RECOVERY=1 node backend/e2e/pairing-ui.mjs` deliberately sends the recipient's queries to an inaccessible pair, verifies the access warning, and checks that Reconnect restores live send/start/complete updates. Browser tests stub diagnostic reporting as well as push.
 
 ## Deploy
 

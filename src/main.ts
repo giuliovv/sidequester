@@ -3,7 +3,7 @@ import 'leaflet/dist/leaflet.css';
 import './style.css';
 import { GoogleAuthProvider, inMemoryPersistence, initializeAuth, linkWithPopup, onAuthStateChanged, signInAnonymously, signInWithCredential, signInWithPopup, signOut, type User } from 'firebase/auth';
 import { deleteApp, initializeApp } from 'firebase/app';
-import { arrayUnion, collection, deleteDoc, doc, onSnapshot, query, runTransaction, serverTimestamp, setDoc, updateDoc, where, type Unsubscribe } from 'firebase/firestore';
+import { arrayUnion, collection, deleteDoc, disableNetwork, doc, enableNetwork, onSnapshot, query, runTransaction, serverTimestamp, setDoc, updateDoc, where, type Unsubscribe } from 'firebase/firestore';
 import { getMessaging, getToken, isSupported, onMessage } from 'firebase/messaging';
 import { app as firebaseApp, auth, db, googleProvider } from './firebase';
 
@@ -104,48 +104,105 @@ function go(next: Screen, id?: string): void {
   if (id) { selectedId = id; markSeen(id); }
   render();
 }
-function stopListeners(): void { unsubs.forEach(stop => stop()); unsubs = []; owned = []; incoming = []; pair = null; pairId = null; }
-function onSyncError(error: Error): void { console.error('Sync failed', error); syncError = 'Connection lost. Your missions will update when it returns.'; render(); }
+let listenerEpoch = 0;
+let retryingSync = false;
+const syncFailures = new Map<string, string>();
+const reportedFailures = new Set<string>();
+function clearSyncError(scope: string): void {
+  syncFailures.delete(scope);
+  syncError = [...syncFailures.values()][0] || '';
+}
+function stopListeners(): void {
+  listenerEpoch++;
+  unsubs.forEach(stop => stop()); unsubs = []; owned = []; incoming = []; pair = null; pairId = null;
+  syncFailures.clear(); syncError = '';
+}
+function onSyncError(error: Error, scope = 'auth'): void {
+  const code = (error as { code?: string }).code || 'unknown';
+  console.error('Sync failed', { scope, code, message: error.message });
+  const message = code === 'permission-denied' ? 'Your mission access could not be verified. Try reconnecting.'
+    : code === 'unauthenticated' ? 'Your session needs to reconnect. Please try again.'
+      : code === 'resource-exhausted' ? 'Mission updates are temporarily busy. Please try again shortly.'
+        : !navigator.onLine ? 'You’re offline. Saved missions are still available.'
+          : 'Mission updates paused. Try reconnecting.';
+  syncFailures.set(scope, message);
+  syncError = [...syncFailures.values()][0] || '';
+  const key = user?.uid + ':' + scope + ':' + code;
+  if (user && !reportedFailures.has(key)) {
+    reportedFailures.add(key);
+    void call<{ scope: string; code: string; version: string }, unknown>('reportSyncError')({ scope, code, version: 'sync-recovery-1' }).catch(() => undefined);
+  }
+  render();
+}
+async function reconnectSync(): Promise<void> {
+  const current = auth.currentUser;
+  if (!current || retryingSync) return;
+  retryingSync = true;
+  try {
+    await current.getIdToken(true);
+    if (auth.currentUser?.uid !== current.uid) return;
+    stopListeners();
+    await disableNetwork(db);
+    await enableNetwork(db);
+    if (auth.currentUser?.uid !== current.uid) return;
+    subscribeProfile(current.uid);
+    render();
+  } catch (error) { onSyncError(error as Error, 'auth'); }
+  finally { retryingSync = false; }
+}
 function subscribeMissions(uid: string, activePairId: string): void {
+  const epoch = listenerEpoch;
+  const current = () => epoch === listenerEpoch && auth.currentUser?.uid === uid && pairId === activePairId;
   const ref = collection(db, 'missions');
   // Rules must be able to prove membership for every possible query result.
   unsubs.push(onSnapshot(query(ref, where('pairId', '==', activePairId), where('fromUid', '==', uid)), snap => {
+    if (!current()) return;
     owned = snap.docs.map(d => ({ ...d.data(), id: d.id }) as Mission);
-    syncError = ''; render();
-  }, onSyncError));
+    clearSyncError('sent'); render();
+  }, error => { if (current()) onSyncError(error, 'sent'); }));
   unsubs.push(onSnapshot(query(ref, where('pairId', '==', activePairId), where('toUid', '==', uid)), snap => {
+    if (!current()) return;
     incoming = snap.docs.map(d => ({ ...d.data(), id: d.id }) as Mission);
-    syncError = ''; render();
-  }, onSyncError));
+    clearSyncError('incoming'); render();
+  }, error => { if (current()) onSyncError(error, 'incoming'); }));
 }
 function subscribeProfile(uid: string): void {
+  const epoch = listenerEpoch;
+  const current = () => epoch === listenerEpoch && auth.currentUser?.uid === uid;
   unsubs.push(onSnapshot(doc(db, 'users', uid), snap => {
+    if (!current()) return;
+    clearSyncError('profile');
     if (!snap.exists()) {
-      const current = auth.currentUser;
-      if (current?.uid === uid) void runTransaction(db, async tx => {
+      const account = auth.currentUser;
+      if (account?.uid === uid) void runTransaction(db, async tx => {
         const ref = doc(db, 'users', uid);
-        if (!(await tx.get(ref)).exists()) tx.set(ref, { displayName: current.displayName || 'Someone', photoURL: current.photoURL || null, pairId: null, fcmTokens: [] });
-      }).catch(onSyncError);
+        if (!(await tx.get(ref)).exists()) tx.set(ref, { displayName: account.displayName || 'Someone', photoURL: account.photoURL || null, pairId: null, fcmTokens: [] });
+      }).catch(error => { if (current()) onSyncError(error, 'profile'); });
       return;
     }
     profile = snap.data() as Profile;
     if (profile.pairId !== pairId) {
-      if (pairId) { unsubs.slice(1).forEach(stop => stop()); unsubs.length = 1; owned = []; incoming = []; pair = null; }
+      unsubs.slice(1).forEach(stop => stop()); unsubs.length = 1; owned = []; incoming = []; pair = null;
+      for (const scope of ['pair', 'sent', 'incoming']) clearSyncError(scope);
       pairId = profile.pairId;
       if (pairId) {
-        unsubs.push(onSnapshot(doc(db, 'pairs', pairId), pairSnap => {
+        const activePairId = pairId;
+        const pairCurrent = () => current() && pairId === activePairId;
+        unsubs.push(onSnapshot(doc(db, 'pairs', activePairId), pairSnap => {
+          if (!pairCurrent()) return;
+          clearSyncError('pair');
           pair = pairSnap.exists() ? pairSnap.data() as Pair : null;
           if (pair?.status === 'active' && (screen === 'invite' || screen === 'accept')) screen = 'home';
           render();
-        }, onSyncError));
-        subscribeMissions(uid, pairId);
+        }, error => { if (pairCurrent()) onSyncError(error, 'pair'); }));
+        subscribeMissions(uid, activePairId);
       }
     }
     if (profile.pairId && (screen === 'invite' || screen === 'accept')) screen = 'home';
     if (profile.pairId) { createdInvite = null; localStorage.removeItem(inviteKey()); }
     render();
     void flushOutbox();
-  }, onSyncError));
+  }, error => { if (current()) onSyncError(error, 'profile'); }));
 }
 async function loadInvite(): Promise<void> {
   if (!inviteCode) return;
@@ -213,7 +270,8 @@ async function flushOutbox(): Promise<void> {
     }
   } finally { outboxBusy = false; render(); }
 }
-window.addEventListener('online', () => void flushOutbox());
+window.addEventListener('online', () => { void flushOutbox(); if (syncFailures.size) void reconnectSync(); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && syncFailures.size) void reconnectSync(); });
 window.addEventListener('hashchange', () => {
   const match = location.hash.match(/^#mission=([A-Za-z0-9_-]+)$/);
   if (match) go('received', match[1]);
@@ -230,7 +288,7 @@ function hero(extra = ''): string {
 function button(label: string, action: string, secondary = false): string { return `<button class="button ${secondary ? 'secondary' : ''}" data-action="${action}">${label}</button>`; }
 function authButton(): string { return user && !user.isAnonymous ? '' : button('Continue with Google', 'sign-in'); }
 function loadingView(): string {
-  return `<div class="standalone"><div class="page-body" role="status" aria-live="polite"><h1>GETTING YOUR MISSIONS</h1><p>${esc(syncError || 'Connecting you and your person…')}</p></div></div>`;
+  return `<div class="standalone"><div class="page-body" role="status" aria-live="polite"><h1>GETTING YOUR MISSIONS</h1><p>${esc(syncError || 'Connecting you and your person…')}</p>${syncError ? button('Reconnect', 'reconnect-sync', true) : ''}</div></div>`;
 }
 function inviteView(): string {
   if (!user || (user.isAnonymous && !pairId)) return `<div class="standalone">${hero('invite-hero')}<div class="page-body"><h1>WHO ARE YOU SENDING MISSIONS TO?</h1><p>Invite one person. Once they join, missions go straight to them.</p>${authButton()}</div></div>`;
@@ -261,7 +319,7 @@ function homeView(): string {
   const sent = active.filter(m => m.fromUid === user?.uid);
   const completed = missions.filter(m => m.status === 'done' || m.status === 'declined');
   if (!p) return pairId ? loadingView() : inviteView();
-  return `<div class="home-layout"><div class="home-pane"><header class="pair-header"><span class="avatars"><i>${initials(profile?.displayName || 'You')}</i><i>${initials(p.name)}</i></span><span>Paired with ${esc(first(p.name))}</span><button class="round" data-action="settings" aria-label="Manage pairing">⚙</button></header><div class="home-map">${hero('home-hero')}</div><div class="home-content"><h1>MISSIONS</h1>${syncError ? `<p class="warning">${esc(syncError)}</p>` : ''}${outbox().length ? `<p class="warning">${outbox().length} mission${outbox().length === 1 ? '' : 's'} waiting to send. ${button('Try again', 'retry-outbox', true)}</p>` : ''}<section><h2>FOR YOU</h2>${forYou.length ? forYou.map(missionRow).join('') : `<div class="empty-mini"><strong>Nothing waiting</strong><p>When ${esc(first(p.name))} sends a mission, it lands here. Until then, you could send one back.</p></div>`}</section><section><h2>SENT BY YOU</h2>${sent.length ? sent.map(missionRow).join('') : '<p class="empty-line">No missions sent yet.</p>'}</section><details class="completed" ${completedOpen ? 'open' : ''}><summary>Completed <span>${completed.length}</span></summary>${completed.map(missionRow).join('') || '<p>Nothing completed yet.</p>'}</details></div><div class="sticky-cta">${button(user?.isAnonymous ? `CONNECT GOOGLE TO SEND TO ${esc(first(p.name).toUpperCase())}` : `NEW MISSION FOR ${esc(first(p.name).toUpperCase())}`, 'compose')}</div></div><div class="desktop-map">${hero('desktop-hero')}<div class="desktop-prompt">Select a mission to see its details.</div></div></div>`;
+  return `<div class="home-layout"><div class="home-pane"><header class="pair-header"><span class="avatars"><i>${initials(profile?.displayName || 'You')}</i><i>${initials(p.name)}</i></span><span>Paired with ${esc(first(p.name))}</span><button class="round" data-action="settings" aria-label="Manage pairing">⚙</button></header><div class="home-map">${hero('home-hero')}</div><div class="home-content"><h1>MISSIONS</h1>${syncError ? `<div class="warning" role="alert">${esc(syncError)}${button('Reconnect', 'reconnect-sync', true)}</div>` : ''}${outbox().length ? `<p class="warning">${outbox().length} mission${outbox().length === 1 ? '' : 's'} waiting to send. ${button('Try again', 'retry-outbox', true)}</p>` : ''}<section><h2>FOR YOU</h2>${forYou.length ? forYou.map(missionRow).join('') : `<div class="empty-mini"><strong>Nothing waiting</strong><p>When ${esc(first(p.name))} sends a mission, it lands here. Until then, you could send one back.</p></div>`}</section><section><h2>SENT BY YOU</h2>${sent.length ? sent.map(missionRow).join('') : '<p class="empty-line">No missions sent yet.</p>'}</section><details class="completed" ${completedOpen ? 'open' : ''}><summary>Completed <span>${completed.length}</span></summary>${completed.map(missionRow).join('') || '<p>Nothing completed yet.</p>'}</details></div><div class="sticky-cta">${button(user?.isAnonymous ? `CONNECT GOOGLE TO SEND TO ${esc(first(p.name).toUpperCase())}` : `NEW MISSION FOR ${esc(first(p.name).toUpperCase())}`, 'compose')}</div></div><div class="desktop-map">${hero('desktop-hero')}<div class="desktop-prompt">Select a mission to see its details.</div></div></div>`;
 }
 function composeView(): string {
   const p = partner();
@@ -364,6 +422,7 @@ async function act(action: string, target: HTMLElement): Promise<void> {
       if (user?.isAnonymous) { await signIn(); if (auth.currentUser?.isAnonymous) return; }
       go('compose'); return;
     }
+    if (action === 'reconnect-sync') { await reconnectSync(); return; }
     if (action === 'settings') { go('settings'); return; }
     if (action === 'enable-push') { await enablePush(); return; }
     if (action === 'pick-place') { go('pick-place'); return; }
@@ -486,7 +545,7 @@ onAuthStateChanged(auth, current => {
   render();
   if (current) void flushOutbox();
   void joinAsGuest();
-}, onSyncError);
+}, error => onSyncError(error));
 void loadInvite();
 if (location.hash.startsWith('#mission=')) { screen = 'received'; selectedId = location.hash.slice(9); }
 render();

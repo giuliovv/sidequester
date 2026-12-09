@@ -211,7 +211,16 @@ async function notify(auth, data) {
   return notifyUser(to, status === 'sent' ? 'New mission' : 'Mission update', body, missionId);
 }
 
-const routes = { createInvite, previewInvite, acceptInvite, revokeInvite, upgradeGuest, renameSelf, endPair, notify };
+async function reportSyncError(auth, data) {
+  const scope = requireText(data?.scope, 20, 'Listener');
+  const code = requireText(data?.code, 60, 'Error code');
+  const version = requireText(data?.version, 40, 'Client version');
+  if (!['auth', 'profile', 'pair', 'sent', 'incoming'].includes(scope)) throw new ApiError(400, 'invalid-argument', 'Unknown listener.');
+  console.warn('client_sync_error', { uid: auth.uid, scope, code, version });
+  return { recorded: true };
+}
+
+const routes = { createInvite, previewInvite, acceptInvite, revokeInvite, upgradeGuest, renameSelf, endPair, notify, reportSyncError };
 const PUBLIC = new Set(['previewInvite']);
 
 const reply = (status, payload) => ({ statusCode: status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }, body: JSON.stringify(payload) });
