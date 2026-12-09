@@ -22,12 +22,12 @@ The look is an original neon coastal-game aesthetic. It does not use GTA assets 
 
 ## Deploy
 
-This app uses an isolated prefix on the existing `StaticSite-test` CloudFormation stack in account `854656252703`; it does not create a separate stack or modify the site at the distribution root. With AWS CLI credentials that can write the shared bucket prefix and invalidate CloudFront:
+Deployment is pending. Do not upload `dist/` directly to S3 or invalidate CloudFront as a deployment method. The shared `StaticSite-test` CloudFormation stack owns bucket `test-854656252703` and distribution `E2KCMPC4W0LXDC` in `us-east-1`. Its `Custom::CDKBucketDeployment` has `Prune: true`, so manually uploaded files may disappear on the next stack update.
 
-```bash
-bash infra/deploy.sh
-```
+Integrate this app into the source of that shared CFN/CDK stack, not a separate Sidequester stack:
 
-The script builds for `/sidequester/`, syncs only `s3://test-854656252703/sidequester/`, invalidates only that CloudFront path, and prints the HTTPS URL. The shared bucket is in `us-east-1`; CloudFront is global. There is no custom domain.
+1. Build with `npm ci && npm run build` (Vite's base is `/sidequester/`).
+2. Include `dist/index.html` and `dist/assets/` under `sidequester/` in the shared stack's deployment asset, alongside its existing files. Preserve the existing root site.
+3. Deploy the updated shared stack through its normal CloudFormation pipeline. The resulting URL is `https://dgnp2tle11eu3.cloudfront.net/sidequester/index.html`.
 
-Live: https://dgnp2tle11eu3.cloudfront.net/sidequester/index.html
+The shared stack source is not present in this repository, and this EC2 role cannot create CloudFormation changesets. Until the owning repository/pipeline is identified and updated, Sidequester is not live.
