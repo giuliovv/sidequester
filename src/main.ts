@@ -16,6 +16,7 @@ type Screen = 'home' | 'invite' | 'accept' | 'compose' | 'received' | 'detail' |
 type OutboxItem = { mission: Omit<Mission, 'createdAt'>; queuedAt: number };
 
 const app = document.querySelector<HTMLDivElement>('#app')!;
+const DEFAULT_MAP_CENTER: L.LatLngExpression = [51.5074, -0.1278];
 /** Calls the Sidequester API (a Lambda behind /api, see backend/). previewInvite is open; everything else sends the Firebase ID token. */
 const call = <I, O>(name: string) => async (payload: I): Promise<{ data: O }> => {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
@@ -259,7 +260,7 @@ async function enablePush(): Promise<void> {
   render();
 }
 function pickerView(): string {
-  return `<div class="picker"><header class="screen-header"><button data-action="compose">‹ Back</button><strong>Pick a place</strong></header><div id="map"></div><div class="picker-controls"><label>Place name<input id="place-name" maxlength="100" placeholder="e.g. Corner shop" value="${esc(draft.place?.name || '')}"></label><p>Tap the map to drop a pin.</p>${button('USE THIS PLACE', 'use-place')}</div></div>`;
+  return `<div class="picker"><header class="screen-header"><button data-action="compose">‹ Back</button><strong>Pick a place</strong></header><div class="picker-map"><div id="map"></div><button class="map-locate" data-action="locate-me" aria-label="Locate me">◎ Locate me</button></div><div class="picker-controls"><label>Place name<input id="place-name" maxlength="100" placeholder="e.g. Corner shop" value="${esc(draft.place?.name || '')}"></label><p>Tap the map to drop a pin.</p>${button('USE THIS PLACE', 'use-place')}</div></div>`;
 }
 function render(): void {
   if (map) { map.remove(); map = null; }
@@ -276,7 +277,7 @@ function render(): void {
 function initMap(): void {
   const node = document.querySelector<HTMLElement>('#map'); if (!node || map) return;
   const place = screen === 'pick-place' ? draft.place : selected()?.place;
-  const center: L.LatLngExpression = place ? [place.lat, place.lng] : geo ? [geo.lat, geo.lng] : [41.901, 12.496];
+  const center: L.LatLngExpression = place ? [place.lat, place.lng] : geo ? [geo.lat, geo.lng] : DEFAULT_MAP_CENTER;
   map = L.map(node, { zoomControl: false, attributionControl: true }).setView(center, 15);
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' }).addTo(map);
   if (screen === 'pick-place') {
@@ -309,6 +310,28 @@ async function act(action: string, target: HTMLElement): Promise<void> {
     if (action === 'settings') { go('settings'); return; }
     if (action === 'enable-push') { await enablePush(); return; }
     if (action === 'pick-place') { go('pick-place'); return; }
+    if (action === 'locate-me') {
+      if (!map || screen !== 'pick-place') return;
+      if (!navigator.geolocation) { toast('Location is not supported by this browser. You can still choose a place on the map.'); return; }
+      const currentMap = map;
+      const control = target as HTMLButtonElement;
+      control.disabled = true;
+      control.textContent = 'Locating…';
+      navigator.geolocation.getCurrentPosition(position => {
+        geo = { lat: position.coords.latitude, lng: position.coords.longitude };
+        if (map !== currentMap) return;
+        currentMap.setView([geo.lat, geo.lng], 16);
+        control.disabled = false;
+        control.textContent = '◎ Locate me';
+        toast('Map centred on you. Tap to choose the mission’s place.');
+      }, error => {
+        if (map !== currentMap) return;
+        control.disabled = false;
+        control.textContent = '◎ Locate me';
+        toast(error.code === 1 ? 'Location permission denied. Allow location in your browser settings, or choose a place on the map.' : 'Could not find your location. Try again or choose a place on the map.');
+      }, { timeout: 10000, maximumAge: 60000, enableHighAccuracy: true });
+      return;
+    }
     if (action === 'open-mission') { const id = target.dataset.id; if (id) go('received', id); return; }
     if (action === 'idea') { draft.title = target.dataset.value || ''; go('compose'); return; }
     if (action === 'remove-place') { draft.place = null; go('compose'); return; }
