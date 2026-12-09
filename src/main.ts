@@ -36,16 +36,17 @@ app.innerHTML = `
       </header>
       <div class="map-status"><span class="status-dot"></span><span id="status-copy">YOUR CITY IS OPEN</span></div>
       <div class="map-tools">
-        <button class="map-tool" id="locate-btn" type="button" title="Find my location" aria-label="Find my location">⌖</button>
+        <button class="map-tool" id="locate-btn" type="button" title="Find my location" aria-label="Find my location"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg></button>
         <button class="map-tool" id="zoom-in" type="button" title="Zoom in" aria-label="Zoom in">+</button>
-        <button class="map-tool" id="zoom-out" type="button" title="Zoom out" aria-label="Zoom out">−</button>
+        <button class="map-tool" id="zoom-out" type="button" title="Zoom out" aria-label="Zoom out">-</button>
       </div>
+      <button class="pin-cancel" id="pin-cancel" type="button">CANCEL PIN</button>
       <div class="map-coordinate" id="coordinate-copy">41°54′ N / 12°29′ E</div>
     </section>
 
     <aside class="mission-panel">
       <div class="panel-top"><span class="eyebrow"><span class="eyebrow-line"></span> THE MISSION BOARD</span><span class="chapter">CHAPTER 01 / REAL LIFE</span></div>
-      <div class="intro"><p class="intro-kicker">THE CITY'S CALLING</p><h1>Make the<br /><em>ordinary</em><br />legendary<span class="title-period">.</span></h1><p class="intro-copy">A grocery run. A surprise coffee. That thing you keep forgetting. Pin it, send it, make it a mission.</p></div>
+      <div class="intro"><p class="intro-kicker">THE CITY'S CALLING</p><h1>Make the<br /> <em>ordinary</em><br /> legendary<span class="title-period">.</span></h1><p class="intro-copy">A grocery run. A surprise coffee. That thing you keep forgetting. Pin it, send it, make it a mission.</p></div>
       <div class="board-heading"><div><span class="eyebrow">ACTIVE MISSIONS</span><strong id="mission-count">00</strong></div><button id="new-mission" class="new-btn" type="button"><span>+</span> NEW MISSION</button></div>
       <div class="mission-list" id="mission-list" aria-live="polite"></div>
       <div class="panel-footer"><span>✳</span> AN ORDINARY DAY, BUT BETTER. <span class="footer-version">V 0.1</span></div>
@@ -73,6 +74,12 @@ app.innerHTML = `
 `;
 
 const map = L.map('map', { zoomControl: false }).setView(DEFAULT_CENTER, 14);
+function visibleMapCenter(target: L.LatLngExpression, zoom: number): L.LatLng {
+  const sheet = document.querySelector<HTMLElement>('.mission-panel');
+  const offset = window.innerWidth <= 860 && sheet ? sheet.getBoundingClientRect().height * 0.28 : 0;
+  return map.unproject(map.project(L.latLng(target), zoom).add(L.point(0, offset)), zoom);
+}
+map.setView(visibleMapCenter(DEFAULT_CENTER, 14), 14);
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
   maxZoom: 19,
   attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap contributors</a>',
@@ -196,7 +203,10 @@ function selectMission(id: string, fly: boolean): void {
   if (!mission) return;
   selectedId = id;
   render();
-  if (fly) map.flyTo([mission.lat, mission.lng], Math.max(map.getZoom(), 15), { duration: 0.8 });
+  if (fly) {
+    const zoom = Math.max(map.getZoom(), 15);
+    map.flyTo(visibleMapCenter([mission.lat, mission.lng], zoom), zoom, { duration: 0.8 });
+  }
   document.querySelector('.mission-card.selected')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
@@ -234,7 +244,7 @@ function importMission(): void {
       showToast('New mission received. Time to move.');
     }
     selectedId = imported.id;
-    map.setView([imported.lat, imported.lng], 15);
+    map.setView(visibleMapCenter([imported.lat, imported.lng], 15), 15);
     history.replaceState(null, '', location.pathname + location.search);
   } catch { showToast('That mission link could not be opened.'); }
 }
@@ -271,6 +281,12 @@ function startPinPlacement(): void {
   document.body.classList.add('pin-mode');
   document.querySelector('.map-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   showToast('Tap anywhere on the map to drop your pin.');
+}
+
+function cancelPinPlacement(): void {
+  placingPin = false;
+  document.body.classList.remove('pin-mode');
+  dialog.showModal();
 }
 
 map.on('click', event => {
@@ -311,13 +327,14 @@ document.querySelector('#new-mission')!.addEventListener('click', openDialog);
 document.querySelector('#close-dialog')!.addEventListener('click', closeDialog);
 document.querySelector('#cancel-dialog')!.addEventListener('click', closeDialog);
 document.querySelector('#pick-location')!.addEventListener('click', startPinPlacement);
+document.querySelector('#pin-cancel')!.addEventListener('click', cancelPinPlacement);
 dialog.addEventListener('cancel', event => { event.preventDefault(); closeDialog(); });
 document.querySelector('#zoom-in')!.addEventListener('click', () => map.zoomIn());
 document.querySelector('#zoom-out')!.addEventListener('click', () => map.zoomOut());
 document.querySelector('#locate-btn')!.addEventListener('click', () => {
   if (!navigator.geolocation) { showToast('Location is not available in this browser.'); return; }
   navigator.geolocation.getCurrentPosition(
-    position => { map.flyTo([position.coords.latitude, position.coords.longitude], 15); showToast('You are on the map.'); },
+    position => { map.flyTo(visibleMapCenter([position.coords.latitude, position.coords.longitude], 15), 15); showToast('You are on the map.'); },
     () => showToast('Location permission is off. You can still move the map.'),
     { enableHighAccuracy: false, timeout: 10000 },
   );
