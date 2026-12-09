@@ -1,6 +1,9 @@
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import './style.css';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { collection, deleteDoc, doc, onSnapshot, query, runTransaction, setDoc, updateDoc, where, writeBatch, type Unsubscribe } from 'firebase/firestore';
+import { auth, db, googleProvider } from './firebase';
 
 type Kind = 'errand' | 'food' | 'surprise' | 'other';
 type Mission = {
@@ -13,6 +16,8 @@ type Mission = {
   createdAt: string;
   done: boolean;
   example?: boolean;
+  ownerUid?: string;
+  assigneeUid?: string | null;
 };
 
 const STORAGE_KEY = 'sidequest-city.missions.v1';
@@ -32,7 +37,7 @@ app.innerHTML = `
       <div class="map-grain" aria-hidden="true"></div>
       <header class="topbar">
         <div class="brand"><span class="brand-mark">✳</span><span>SIDEQUEST<span class="brand-accent"> CITY</span></span></div>
-        <span class="topbar-tag">EVERYDAY ADVENTURES</span>
+        <button class="auth-button" id="auth-button" type="button">SIGN IN TO SYNC</button>
       </header>
       <div class="map-status"><span class="status-dot"></span><span id="status-copy">YOUR CITY IS OPEN</span></div>
       <div class="map-tools">
@@ -48,6 +53,8 @@ app.innerHTML = `
       <div class="panel-top"><span class="eyebrow"><span class="eyebrow-line"></span> THE MISSION BOARD</span><span class="chapter">CHAPTER 01 / REAL LIFE</span></div>
       <div class="intro"><p class="intro-kicker">THE CITY'S CALLING</p><h1>Make the<br /> <em>ordinary</em><br /> legendary<span class="title-period">.</span></h1><p class="intro-copy">A grocery run. A surprise coffee. That thing you keep forgetting. Pin it, send it, make it a mission.</p></div>
       <div class="board-heading"><div><span class="eyebrow">ACTIVE MISSIONS</span><strong id="mission-count">00</strong></div><button id="new-mission" class="new-btn" type="button"><span>+</span> NEW MISSION</button></div>
+      <div class="sync-note" id="sync-note">Guest missions stay on this device. Sign in to sync and share progress.</div>
+      <button id="import-local" class="import-local" type="button" hidden>MOVE LOCAL MISSIONS TO MY ACCOUNT</button>
       <div class="mission-list" id="mission-list" aria-live="polite"></div>
       <div class="panel-footer"><span>✳</span> AN ORDINARY DAY, BUT BETTER. <span class="footer-version">V 0.1</span></div>
     </aside>
@@ -91,6 +98,13 @@ const list = document.querySelector<HTMLDivElement>('#mission-list')!;
 const toast = document.querySelector<HTMLDivElement>('#toast')!;
 const pinLabel = document.querySelector<HTMLParagraphElement>('#pin-label')!;
 let missions = loadMissions();
+let currentUser: User | null = null;
+let authReady = false;
+let ownerMissions: Mission[] = [];
+let assignedMissions: Mission[] = [];
+let cloudUnsubs: Unsubscribe[] = [];
+let syncError = false;
+let pendingInvite = location.hash.match(/^#quest=([0-9a-f-]{36})$/i)?.[1] ?? null;
 let selectedId: string | null = null;
 let placingPin = false;
 let draftLocation: L.LatLng | null = null;
@@ -121,8 +135,90 @@ function loadMissions(): Mission[] {
 }
 
 function saveMissions(): void {
+  if (currentUser) return;
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(missions)); }
   catch { showToast('Browser storage is unavailable. This mission will not persist.'); }
+}
+
+function localMissions(): Mission[] {
+  return loadMissions().filter(m => !m.example);
+}
+
+function refreshImportButton(): void {
+  const button = document.querySelector<HTMLButtonElement>('#import-local')!;
+  button.hidden = !currentUser || localMissions().length === 0;
+}
+
+function mergeCloudMissions(): void {
+  missions = [...new Map([...ownerMissions, ...assignedMissions].map(m => [m.id, m])).values()]
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  render();
+}
+
+function subscribeMissions(uid: string): void {
+  cloudUnsubs.forEach(unsub => unsub());
+  cloudUnsubs = [];
+  ownerMissions = [];
+  assignedMissions = [];
+  syncError = false;
+  missions = [];
+  render();
+  const ref = collection(db, 'missions');
+  const onError = (error: Error) => {
+    console.error('Mission sync failed', error);
+    syncError = true;
+    render();
+    showToast('Mission sync is unavailable. Check Firebase setup and retry.');
+  };
+  cloudUnsubs.push(onSnapshot(query(ref, where('ownerUid', '==', uid)), snapshot => {
+    if (auth.currentUser?.uid !== uid) return;
+    ownerMissions = snapshot.docs.map(item => item.data()).filter(isMission);
+    mergeCloudMissions();
+  }, onError));
+  cloudUnsubs.push(onSnapshot(query(ref, where('assigneeUid', '==', uid)), snapshot => {
+    if (auth.currentUser?.uid !== uid) return;
+    assignedMissions = snapshot.docs.map(item => item.data()).filter(isMission);
+    mergeCloudMissions();
+  }, onError));
+}
+
+async function claimInvite(id: string, uid: string): Promise<void> {
+  const ref = doc(db, 'missions', id);
+  await runTransaction(db, async tx => {
+    const snap = await tx.get(ref);
+    if (!snap.exists()) throw new Error('Mission not found');
+    const data = snap.data();
+    if (data.ownerUid === uid || data.assigneeUid === uid) return;
+    if (data.assigneeUid != null) throw new Error('This mission has already been claimed');
+    tx.update(ref, { assigneeUid: uid });
+  });
+  pendingInvite = null;
+  history.replaceState(null, '', location.pathname + location.search);
+  selectedId = id;
+  showToast('Mission added. Progress now syncs for both players.');
+}
+
+async function importLocalMissions(): Promise<void> {
+  const user = currentUser;
+  if (!user) return;
+  const local = localMissions();
+  if (!local.length) return;
+  if (!confirm(`Move ${local.length} local mission${local.length === 1 ? '' : 's'} to ${user.displayName || user.email || 'your account'}?`)) return;
+  try {
+    const batch = writeBatch(db);
+    for (const mission of local) {
+      const id = crypto.randomUUID();
+      const { example: _example, ownerUid: _ownerUid, assigneeUid: _assigneeUid, ...data } = mission;
+      batch.set(doc(db, 'missions', id), { ...data, id, ownerUid: user.uid, assigneeUid: null });
+    }
+    await batch.commit();
+    localStorage.removeItem(STORAGE_KEY);
+    refreshImportButton();
+    showToast('Local missions moved to your account.');
+  } catch (error) {
+    console.error('Local import failed', error);
+    showToast('Could not move local missions. They are still on this device.');
+  }
 }
 
 function showToast(message: string): void {
@@ -150,7 +246,9 @@ function render(): void {
   if (missions.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty-state';
-    empty.innerHTML = '<span>✳</span><strong>Nothing on the radar.</strong><p>Your next side quest starts with one pin.</p>';
+    empty.innerHTML = syncError && currentUser
+      ? '<span>!</span><strong>Sync is unavailable.</strong><p>Your missions are still stored in Firebase. Try refreshing this page.</p>'
+      : '<span>✳</span><strong>Nothing on the radar.</strong><p>Your next side quest starts with one pin.</p>';
     list.append(empty);
   }
 
@@ -168,7 +266,8 @@ function render(): void {
     type.textContent = `${kindGlyphs[mission.kind]} ${kindLabels[mission.kind].toUpperCase()}`;
     const number = document.createElement('span');
     number.className = 'mission-number';
-    number.textContent = mission.example ? 'EXAMPLE MISSION' : `QUEST ${String(missions.length - index).padStart(2, '0')}`;
+    number.textContent = mission.example ? 'EXAMPLE MISSION' :
+      mission.ownerUid && mission.ownerUid !== currentUser?.uid ? 'SENT TO YOU' : `QUEST ${String(missions.length - index).padStart(2, '0')}`;
     top.append(type, number);
     const title = document.createElement('h3');
     title.textContent = mission.title;
@@ -180,9 +279,9 @@ function render(): void {
     const go = actionButton('↗ OPEN MAP', () => selectMission(mission.id, true));
     const share = actionButton('◇ SHARE', () => void shareMission(mission));
     const done = actionButton(mission.done ? '↺ REOPEN' : '✓ COMPLETE', () => toggleDone(mission.id));
-    const remove = actionButton('×', () => removeMission(mission.id), 'remove-mission');
-    remove.title = 'Delete mission';
-    remove.setAttribute('aria-label', `Delete ${mission.title}`);
+    const remove = actionButton('×', () => void removeMission(mission.id), 'remove-mission');
+    remove.title = mission.ownerUid && mission.ownerUid !== currentUser?.uid ? 'Leave mission' : 'Delete mission';
+    remove.setAttribute('aria-label', `${remove.title}: ${mission.title}`);
     footer.append(go, share, done, remove);
     card.append(top, title, details, footer);
     list.append(card);
@@ -210,17 +309,33 @@ function selectMission(id: string, fly: boolean): void {
   document.querySelector('.mission-card.selected')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
-function toggleDone(id: string): void {
-  missions = missions.map(m => m.id === id ? { ...m, done: !m.done } : m);
-  const mission = missions.find(m => m.id === id)!;
-  saveMissions(); render();
-  showToast(mission.done ? 'MISSION COMPLETE. Nice work.' : 'Mission back on the board.');
+async function toggleDone(id: string): Promise<void> {
+  const mission = missions.find(m => m.id === id);
+  if (!mission) return;
+  if (currentUser && mission.ownerUid) {
+    try { await updateDoc(doc(db, 'missions', id), { done: !mission.done }); }
+    catch (error) { console.error('Mission update failed', error); showToast('Could not update this mission.'); return; }
+  } else {
+    missions = missions.map(m => m.id === id ? { ...m, done: !m.done } : m);
+    saveMissions(); render();
+  }
+  showToast(!mission.done ? 'MISSION COMPLETE. Nice work.' : 'Mission back on the board.');
 }
 
-function removeMission(id: string): void {
-  missions = missions.filter(m => m.id !== id);
+async function removeMission(id: string): Promise<void> {
+  const mission = missions.find(m => m.id === id);
+  if (!mission) return;
+  if (currentUser && mission.ownerUid) {
+    try {
+      if (mission.ownerUid === currentUser.uid) await deleteDoc(doc(db, 'missions', id));
+      else await updateDoc(doc(db, 'missions', id), { assigneeUid: null });
+    } catch (error) { console.error('Mission removal failed', error); showToast('Could not remove this mission.'); return; }
+  } else {
+    missions = missions.filter(m => m.id !== id);
+    saveMissions(); render();
+  }
   if (selectedId === id) selectedId = null;
-  saveMissions(); render(); showToast('Mission removed.');
+  showToast(mission.ownerUid && mission.ownerUid !== currentUser?.uid ? 'You left this mission.' : 'Mission removed.');
 }
 
 function encodeMission(mission: Mission): string {
@@ -228,7 +343,16 @@ function encodeMission(mission: Mission): string {
   return btoa(String.fromCharCode(...new TextEncoder().encode(payload))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-function importMission(): void {
+async function importMission(): Promise<void> {
+  if (pendingInvite) {
+    if (!currentUser) {
+      if (authReady) showToast('Sign in to claim this shared mission.');
+      return;
+    }
+    try { await claimInvite(pendingInvite, currentUser.uid); }
+    catch (error) { console.error('Could not claim mission', error); showToast(error instanceof Error ? error.message : 'Could not claim mission.'); }
+    return;
+  }
   const match = location.hash.match(/^#mission=([A-Za-z0-9_-]{1,1800})$/);
   if (!match) return;
   try {
@@ -238,19 +362,26 @@ function importMission(): void {
     const raw = data as Partial<Mission>;
     const imported = { ...raw, id: `shared-${match[1]}`, createdAt: new Date().toISOString(), done: false };
     if (!isMission(imported)) throw new Error('Invalid mission');
-    if (!missions.some(m => m.id === imported.id)) {
-      missions.unshift(imported);
-      saveMissions();
-      showToast('New mission received. Time to move.');
+    if (currentUser) {
+      const id = crypto.randomUUID();
+      const mission = { ...imported, id, ownerUid: currentUser.uid, assigneeUid: null };
+      await setDoc(doc(db, 'missions', id), mission);
+      selectedId = id;
+    } else {
+      if (!missions.some(m => m.id === imported.id)) {
+        missions.unshift(imported);
+        saveMissions();
+      }
+      selectedId = imported.id;
     }
-    selectedId = imported.id;
+    showToast('New mission received. Time to move.');
     map.setView(visibleMapCenter([imported.lat, imported.lng], 15), 15);
     history.replaceState(null, '', location.pathname + location.search);
   } catch { showToast('That mission link could not be opened.'); }
 }
 
 async function shareMission(mission: Mission): Promise<void> {
-  const url = `${location.origin}${location.pathname}#mission=${encodeMission(mission)}`;
+  const url = `${location.origin}${location.pathname}${mission.ownerUid ? `#quest=${mission.id}` : `#mission=${encodeMission(mission)}`}`;
   try {
     if (navigator.share) await navigator.share({ title: `Mission: ${mission.title}`, text: 'New side quest for you.', url });
     else { await navigator.clipboard.writeText(url); showToast('Mission link copied. Send it to your player.'); }
@@ -305,7 +436,7 @@ map.on('moveend', () => {
   document.querySelector('#coordinate-copy')!.textContent = `${Math.abs(center.lat).toFixed(3)}° ${center.lat >= 0 ? 'N' : 'S'} / ${Math.abs(center.lng).toFixed(3)}° ${center.lng >= 0 ? 'E' : 'W'}`;
 });
 
-form.addEventListener('submit', event => {
+form.addEventListener('submit', async event => {
   event.preventDefault();
   const title = document.querySelector<HTMLInputElement>('#title-input')!.value.trim();
   if (!title) return;
@@ -318,9 +449,18 @@ form.addEventListener('submit', event => {
     lat: draftLocation.lat, lng: draftLocation.lng,
     createdAt: new Date().toISOString(), done: false,
   };
-  missions.push(mission);
-  saveMissions(); closeDialog(); render(); selectMission(mission.id, true);
-  showToast('MISSION POSTED. Share it with your player.');
+  if (currentUser) {
+    try {
+      const cloudMission = { ...mission, ownerUid: currentUser.uid, assigneeUid: null };
+      await setDoc(doc(db, 'missions', mission.id), cloudMission);
+      closeDialog();
+      showToast('MISSION POSTED. Share it with your player.');
+    } catch (error) { console.error('Mission creation failed', error); showToast('Could not post mission. Try again.'); }
+  } else {
+    missions.push(mission);
+    saveMissions(); closeDialog(); render(); selectMission(mission.id, true);
+    showToast('MISSION POSTED. Share it with your player.');
+  }
 });
 
 document.querySelector('#new-mission')!.addEventListener('click', openDialog);
@@ -340,6 +480,33 @@ document.querySelector('#locate-btn')!.addEventListener('click', () => {
   );
 });
 
-importMission();
+document.querySelector('#import-local')!.addEventListener('click', () => void importLocalMissions());
+document.querySelector('#auth-button')!.addEventListener('click', async () => {
+  try {
+    if (currentUser) await signOut(auth);
+    else await signInWithPopup(auth, googleProvider);
+  } catch (error) {
+    console.error('Sign-in failed', error);
+    showToast('Sign-in failed. Check that Google sign-in and this domain are enabled.');
+  }
+});
+onAuthStateChanged(auth, user => {
+  currentUser = user;
+  authReady = true;
+  const authButton = document.querySelector<HTMLButtonElement>('#auth-button')!;
+  authButton.textContent = user ? `${user.displayName?.split(' ')[0] || 'ACCOUNT'} · SIGN OUT` : 'SIGN IN TO SYNC';
+  document.querySelector<HTMLElement>('#sync-note')!.textContent = user
+    ? 'Your missions sync across devices. Share a mission to assign it to another player.'
+    : 'Guest missions stay on this device. Sign in to sync and share progress.';
+  if (user) subscribeMissions(user.uid);
+  else {
+    cloudUnsubs.forEach(unsub => unsub());
+    cloudUnsubs = [];
+    syncError = false;
+    missions = loadMissions();
+    render();
+  }
+  refreshImportButton();
+  void importMission();
+}, error => { console.error('Auth initialization failed', error); showToast('Sign-in is unavailable right now. Guest mode still works.'); });
 render();
-if (selectedId) requestAnimationFrame(() => document.querySelector('.mission-card.selected')?.scrollIntoView({ block: 'nearest' }));

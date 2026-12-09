@@ -46,3 +46,10 @@
 @media (min-width: 861px) { .pin-cancel { display: none; } }
 .map-tool svg { display: block; width: 22px; height: 22px; margin: auto; }
 @media (max-width: 860px) { .map-tools { display: flex; } }
+.auth-button { pointer-events: auto; min-height: 44px; max-width: 180px; padding: 0 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border: 1px solid #f8c7aa; border-radius: 7px; background: #28182f; color: #fff2e3; font: 500 10px 'DM Mono',monospace; letter-spacing: .05em; box-shadow: 3px 3px 0 #140b19; }
+.auth-button:hover { background: #49324e; }
+.sync-note { padding: 0 26px 12px; color: #caaaba; font-size: 12px; line-height: 1.4; }
+.import-local { align-self: flex-start; margin: 0 26px 12px; padding: 10px 13px; border: 1px solid #f8c7aa; border-radius: 6px; background: #49324e; color: #fff2e3; font: 500 10px 'DM Mono',monospace; letter-spacing: .05em; }
+.import-local[hidden] { display: none; }
+@media (max-width: 860px) { .auth-button { max-width: 152px; font-size: 9px; } .sync-note { padding: 0 18px 9px; font-size: 11px; } .import-local { margin-left: 18px; margin-right: 18px; } }
+@media (max-width: 430px) { .brand { font-size: 13px; gap: 6px; } .brand-mark { width: 29px; height: 29px; font-size: 22px; } .auth-button { max-width: 124px; padding: 0 8px; font-size: 8px; } }

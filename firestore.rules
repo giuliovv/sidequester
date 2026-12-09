@@ -1,0 +1,47 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /missions/{missionId} {
+      function signedIn() { return request.auth != null; }
+      function owner() { return signedIn() && resource.data.ownerUid == request.auth.uid; }
+      function assignee() { return signedIn() && resource.data.assigneeUid == request.auth.uid; }
+      function validMission() {
+        return request.resource.data.keys().hasOnly([
+          'id', 'title', 'details', 'kind', 'lat', 'lng', 'createdAt',
+          'done', 'ownerUid', 'assigneeUid'
+        ])
+        && request.resource.data.id == missionId
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.title.size() <= 70
+        && request.resource.data.details is string
+        && request.resource.data.details.size() <= 240
+        && request.resource.data.kind in ['errand', 'food', 'surprise', 'other']
+        && request.resource.data.lat is number
+        && request.resource.data.lat >= -90 && request.resource.data.lat <= 90
+        && request.resource.data.lng is number
+        && request.resource.data.lng >= -180 && request.resource.data.lng <= 180
+        && request.resource.data.createdAt is string
+        && request.resource.data.done is bool
+        && request.resource.data.ownerUid is string;
+      }
+      // A random document ID is the invitation secret until a recipient claims it.
+      allow get: if signedIn() && (owner() || assignee() || resource.data.assigneeUid == null);
+      allow list: if owner() || assignee();
+      allow create: if signedIn() && validMission()
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.assigneeUid == null
+        && request.resource.data.done == false;
+      allow update: if signedIn() && validMission() && (
+        ((owner() || assignee())
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['done']))
+        || (resource.data.assigneeUid == null
+          && request.resource.data.assigneeUid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['assigneeUid']))
+        || (assignee() && request.resource.data.assigneeUid == null
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['assigneeUid']))
+      );
+      allow delete: if owner();
+    }
+  }
+}

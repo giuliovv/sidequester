@@ -1,6 +1,6 @@
 # Sidequest City
 
-A small, mobile-first map for turning errands into missions. One person creates a mission and shares its link; the recipient opens it and marks it complete. No account or server required.
+A small, mobile-first map for turning errands into missions. Guest missions live on one device. Sign in with Google to sync missions across devices, share an assignment link, and see completion updates from the other player in real time.
 
 ## Run
 
@@ -14,9 +14,20 @@ Open the URL Vite prints (usually `http://localhost:5173`). `npm run build` crea
 ## How it works
 
 - Click **New mission**, write an errand, then tap the map to place its marker. You can also use your location to move the map to your area.
-- Click **Share mission** to copy a link containing that single mission's details. No server stores or syncs missions.
-- Created and received missions, plus their completion status, are saved in this browser's `localStorage`.
-- Map tiles and address search are third-party services (OpenStreetMap and Nominatim). Do not put private information in mission text or share links. For a public launch, use a production tile/geocoding provider and a real backend for synchronized state.
+- Guests can create missions without an account. They remain in `localStorage`; legacy links embed the mission and import a separate copy on the recipient's device.
+- Signed-in users store missions in Firestore. Share a mission to send a claimable link. The first signed-in recipient to open it becomes the assignee; both users can mark it complete. The owner can delete it, and the assignee can leave it.
+- Existing guest missions are **not** uploaded automatically on sign-in. Use **Move local missions to my account** to import them explicitly. The local copy is removed only after Firestore confirms the batch.
+- Firestore rules in `firestore.rules` restrict list and writes to the owner or assignee. An unclaimed mission can be fetched by any signed-in user who knows its random link ID, but cannot be listed. Treat links as invitations, not as private messages.
+- Map tiles come from OpenStreetMap. Do not put sensitive information in mission text or share links. For a public launch, use a production tile provider and add abuse/cost controls for mission creation.
+
+## Firebase setup
+
+Firebase project: `sidequester-e6740`. The web config in `src/firebase.ts` is public; no Admin SDK key is shipped to the browser. To activate cloud sync:
+
+1. Enable **Authentication → Sign-in method → Google** and add `sidequester.aws.giuliovaccari.it` to **Authentication → Settings → Authorized domains**.
+2. Create a **Cloud Firestore Standard** database in **Native mode**, preferably in an EU location. Use restrictive initial rules; location cannot be changed later.
+3. Deploy `firestore.rules` before inviting users: `firebase deploy --only firestore:rules --project sidequester-e6740` (the repo includes `firebase.json`). Verify the published rules in the Firebase console.
+4. The AWS-hosted deployment uses only the public web SDK. Administrative operations from this EC2 use keyless AWS-to-Google federation via `GOOGLE_APPLICATION_CREDENTIALS=/home/ubuntu/.config/sidequester/aws-wif.json`; never commit a service-account private key.
 
 The look is an original neon coastal-game aesthetic. It does not use GTA assets or branding.
 
