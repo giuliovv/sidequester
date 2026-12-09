@@ -22,10 +22,12 @@ The look is an original neon coastal-game aesthetic. It does not use GTA assets 
 
 ## Deploy
 
-The infrastructure is in `infra/cloudformation.yaml`: a private S3 bucket with CloudFront Origin Access Control. With AWS CLI credentials for account `854656252703`:
+This app uses an isolated prefix on the existing `StaticSite-test` CloudFormation stack in account `854656252703`; it does not create a separate stack or modify the site at the distribution root. With AWS CLI credentials that can write the shared bucket prefix and invalidate CloudFront:
 
 ```bash
 bash infra/deploy.sh
 ```
 
-The script builds, deploys/updates `SidequesterStack` in `eu-west-1`, uploads the static files, invalidates CloudFront, and prints the HTTPS URL. CloudFront itself is global. A custom domain is not configured.
+The script builds for `/sidequester/`, syncs only `s3://test-854656252703/sidequester/`, invalidates only that CloudFront path, and prints the HTTPS URL. The shared bucket is in `us-east-1`; CloudFront is global. There is no custom domain.
+
+Live: https://dgnp2tle11eu3.cloudfront.net/sidequester/index.html
