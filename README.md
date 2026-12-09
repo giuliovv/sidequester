@@ -1,56 +1,49 @@
-# Sidequest City
+# Sidequester
 
-A small, mobile-first map for turning errands into missions. Guest missions live on one device. Sign in with Google to sync missions across devices, share an assignment link, and see completion updates from the other player in real time.
+A two-person missions app. Pair once, then send everyday missions directly to each other. No accounts beyond Google sign-in, no score, streaks, or points. A mission needs only a title; place and note are optional.
 
-## Run
+## Local development
 
 ```bash
-npm install
+npm ci
 npm run dev
 ```
 
-Open the URL Vite prints (usually `http://localhost:5173`). `npm run build` creates a static `dist/` folder suitable for static hosting.
+Firebase project: `sidequester-e6740`. The web config in `src/firebase.ts` is public; Auth, Firestore rules, and callable functions enforce access. Google sign-in must be enabled, and the local or deployed hostname must be in Firebase Auth's authorized domains.
 
-## How it works
+## Flow and data
 
-- Click **New mission**, write an errand, then tap the map to place its marker. You can also use your location to move the map to your area.
-- Guests can create missions without an account. They remain in `localStorage`; legacy links embed the mission and import a separate copy on the recipient's device.
-- Signed-in users store missions in Firestore. Share a mission to send a claimable link. The first signed-in recipient to open it becomes the assignee; both users can mark it complete. The owner can delete it, and the assignee can leave it.
-- Existing guest missions are **not** uploaded automatically on sign-in. Use **Move local missions to my account** to import them explicitly. The local copy is removed only after Firestore confirms the batch.
-- Firestore rules in `firestore.rules` restrict list and writes to the owner or assignee. An unclaimed mission can be fetched by any signed-in user who knows its random link ID, but cannot be listed. Treat links as invitations, not as private messages.
-- Map tiles come from OpenStreetMap. Do not put sensitive information in mission text or share links. For a public launch, use a production tile provider and add abuse/cost controls for mission creation.
+- `users/{uid}` stores display name, photo URL, one `pairId`, and optional FCM tokens.
+- `invites/{code}` is a 48-hour single-use invite. `createInvite`, `previewInvite`, and `acceptInvite` are callable Cloud Functions. Acceptance uses a Firestore transaction so one user cannot join two pairs.
+- `pairs/{id}` has exactly two members. The browser cannot change membership. `endPair` ends the pair for both people; `renameSelf` updates both the profile and pair display name.
+- `missions/{id}` belongs to a pair. The sender creates and may edit/cancel only while `sent`; only the recipient can start, finish, decline, or reply to a completed mission. Real-time listeners update both sides. Firestore persistence and a local outbox cover offline sends. The outbox uses stable document IDs so a retry cannot create a duplicate mission.
+- Legacy claim-link rules remain temporarily for previously shared links; the new UI does not create them.
+- A paired mission with a place shows an OpenStreetMap/Leaflet map and an Open in Maps link. Walking time is a straight-line estimate from optional browser geolocation, not a routed ETA. No opening-hours data is shown.
 
-## Firebase setup
+## Notifications
 
-Firebase project: `sidequester-e6740`. The web config in `src/firebase.ts` is public; no Admin SDK key is shipped to the browser. To activate cloud sync:
+Cloud Functions send FCM on mission creation and on started, done, or declined transitions. In Settings, Enable notifications asks for browser permission and registers a Web Push token. Set `VITE_FIREBASE_VAPID_KEY` from Firebase Console > Project Settings > Cloud Messaging > Web Push certificates (see `.env.example`). This public key can be set at build time. Push is optional; real-time listeners still show every change without it. The service worker is `public/firebase-messaging-sw.js`.
 
-1. Enable **Authentication → Sign-in method → Google** and add `sidequester.aws.giuliovaccari.it` to **Authentication → Settings → Authorized domains**.
-2. Create a **Cloud Firestore Standard** database in **Native mode**, preferably in an EU location. Use restrictive initial rules; location cannot be changed later.
-3. Deploy `firestore.rules` before inviting users: `firebase deploy --only firestore:rules --project sidequester-e6740` (the repo includes `firebase.json`). Verify the published rules in the Firebase console.
-4. The AWS-hosted deployment uses only the public web SDK. Administrative operations from this EC2 use keyless AWS-to-Google federation via `GOOGLE_APPLICATION_CREDENTIALS=/home/ubuntu/.config/sidequester/aws-wif.json`; never commit a service-account private key.
+## Checks and deploy
 
-The look is an original neon coastal-game aesthetic. It does not use GTA assets or branding.
+```bash
+npm run build
+node --check functions/index.js
+GOOGLE_APPLICATION_CREDENTIALS=/path/to/aws-wif.json python3 tests/rules_test.py
+```
 
-## Pairing rollout (PR 1)
-
-The pairing foundation adds `users`, `invites`, and `pairs` documents. The existing mission-claim links remain available until the paired mission UI ships. A signed-in person can create a 48-hour, one-use invite; the recipient joins with Google sign-in. Cloud Functions perform the atomic acceptance transaction, and Firestore rules deny browser edits to pair membership. The next PR replaces per-mission sharing with direct paired assignments.
-
-Before testing a merged pairing build, deploy the callable functions and rules to the same Firebase project:
+The rules test uses Firebase's non-publishing Rules Test API. To deploy backend first (requires Firebase Functions billing and Google deploy IAM):
 
 ```bash
 cd functions && npm ci && cd ..
-npx firebase-tools deploy --only functions,firestore:rules --project sidequester-e6740
+GOOGLE_APPLICATION_CREDENTIALS=/path/to/aws-wif.json npx firebase-tools deploy --only functions,firestore:rules --project sidequester-e6740
 ```
 
-This requires Firebase Functions billing to be enabled. Rules can be checked without publishing them using `GOOGLE_APPLICATION_CREDENTIALS=/home/ubuntu/.config/sidequester/aws-wif.json python3 tests/rules_test.py` from this EC2 (or equivalent Google ADC with Firebase Rules permissions).
-
-## Deploy
-
-The `Sidequester` CDK stack owns its private S3 bucket, CloudFront distribution, and Route 53 records. It uses the existing `aws.giuliovaccari.it` delegated zone and wildcard certificate. Deploy only through CloudFormation/CDK, never by uploading files manually:
+After backend succeeds, deploy the static frontend through the `Sidequester` CDK/CloudFormation stack, not manual S3 upload:
 
 ```bash
 npm ci && npm run build
 cd infra && npm ci && npm run deploy
 ```
 
-The URL is `https://sidequester.aws.giuliovaccari.it`. To remove all resources, run `npm run destroy` from `infra/` and review the CDK confirmation. The shared `StaticSite-test` stack is not touched.
+Live URL: `https://sidequester.aws.giuliovaccari.it`. The CDK stack owns its S3 bucket, CloudFront distribution, and Route 53 records in the existing delegated `aws.giuliovaccari.it` zone. The design is original and uses no Rockstar assets.

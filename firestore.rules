@@ -87,6 +87,7 @@ service cloud.firestore {
       }
       function pairedUpdate() {
         return pairedReader() && validPaired()
+          && get(/databases/$(database)/documents/pairs/$(resource.data.pairId)).data.status == 'active'
           && request.resource.data.pairId == resource.data.pairId
           && request.resource.data.fromUid == resource.data.fromUid
           && request.resource.data.toUid == resource.data.toUid
@@ -102,6 +103,8 @@ service cloud.firestore {
               || (resource.data.status == 'started' && request.resource.data.status == 'done'
                 && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'doneAt', 'reply'])
                 && 'doneAt' in request.resource.data)
+              || (resource.data.status == 'done' && request.resource.data.status == 'done'
+                && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reply']))
             ))
           );
       }
@@ -143,7 +146,8 @@ service cloud.firestore {
         || (assignee() && request.resource.data.assigneeUid == null
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['assigneeUid']))
       ));
-      allow delete: if (pairedReader() && request.auth.uid == resource.data.fromUid && resource.data.status == 'sent') || (!paired() && owner());
+      allow delete: if (pairedReader() && request.auth.uid == resource.data.fromUid && resource.data.status == 'sent'
+        && get(/databases/$(database)/documents/pairs/$(resource.data.pairId)).data.status == 'active') || (!paired() && owner());
     }
   }
 }

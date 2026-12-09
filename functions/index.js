@@ -2,6 +2,8 @@ const { randomBytes } = require('node:crypto');
 const { initializeApp } = require('firebase-admin/app');
 const { getFirestore, FieldValue, Timestamp } = require('firebase-admin/firestore');
 const { onCall, HttpsError } = require('firebase-functions/v2/https');
+const { onDocumentCreated, onDocumentUpdated } = require('firebase-functions/v2/firestore');
+const { getMessaging } = require('firebase-admin/messaging');
 
 initializeApp();
 const db = getFirestore();
@@ -82,4 +84,80 @@ exports.acceptInvite = onCall(options, async request => {
     tx.update(inviteRef, { status: 'accepted', usedBy: uid });
     return { pairId: pairRef.id };
   });
+});
+
+exports.renameSelf = onCall(options, async request => {
+  const uid = requireUid(request);
+  const displayName = requireText(request.data?.displayName, 60, 'Your name');
+  const userRef = db.doc(`users/${uid}`);
+  await db.runTransaction(async tx => {
+    const user = await tx.get(userRef);
+    if (!user.exists) throw new HttpsError('failed-precondition', 'Profile not found.');
+    const pairRef = user.get('pairId') ? db.doc(`pairs/${user.get('pairId')}`) : null;
+    const pair = pairRef ? await tx.get(pairRef) : null;
+    tx.update(userRef, { displayName });
+    if (pair?.exists && pair.get('members').includes(uid)) tx.update(pairRef, { [`names.${uid}`]: displayName });
+  });
+  return { displayName };
+});
+
+exports.endPair = onCall(options, async request => {
+  const uid = requireUid(request);
+  const userRef = db.doc(`users/${uid}`);
+  await db.runTransaction(async tx => {
+    const user = await tx.get(userRef);
+    const pairId = user.exists ? user.get('pairId') : null;
+    if (!pairId) throw new HttpsError('failed-precondition', 'You are not paired.');
+    const pairRef = db.doc(`pairs/${pairId}`);
+    const pair = await tx.get(pairRef);
+    if (!pair.exists || !pair.get('members').includes(uid) || pair.get('status') !== 'active') {
+      throw new HttpsError('failed-precondition', 'Pair is not active.');
+    }
+    const members = pair.get('members');
+    const refs = members.map(member => db.doc(`users/${member}`));
+    const profiles = await Promise.all(refs.map(ref => tx.get(ref)));
+    tx.update(pairRef, { status: 'ended' });
+    profiles.forEach((profile, index) => {
+      if (profile.exists && profile.get('pairId') === pairId) tx.update(refs[index], { pairId: null });
+    });
+  });
+  return { ended: true };
+});
+
+async function notifyUser(uid, title, body, missionId) {
+  const profile = await db.doc(`users/${uid}`).get();
+  const tokens = [...new Set(profile.exists ? profile.get('fcmTokens') || [] : [])].filter(token => typeof token === 'string').slice(0, 10);
+  if (!tokens.length) return;
+  const result = await getMessaging().sendEachForMulticast({
+    tokens,
+    notification: { title, body },
+    webpush: { fcmOptions: { link: `https://sidequester.aws.giuliovaccari.it/#mission=${missionId}` } },
+    data: { missionId },
+  });
+  const invalid = result.responses.flatMap((response, index) =>
+    !response.success && ['messaging/registration-token-not-registered', 'messaging/invalid-registration-token'].includes(response.error?.code)
+      ? [tokens[index]] : []);
+  if (invalid.length) await db.doc(`users/${uid}`).update({ fcmTokens: FieldValue.arrayRemove(...invalid) });
+}
+
+async function nameFor(uid) {
+  const profile = await db.doc(`users/${uid}`).get();
+  return profile.exists ? profile.get('displayName') || 'Your person' : 'Your person';
+}
+
+exports.missionCreated = onDocumentCreated({ document: 'missions/{missionId}', region }, async event => {
+  const mission = event.data?.data();
+  if (!mission?.pairId || !mission.toUid) return;
+  await notifyUser(mission.toUid, 'New mission', `${await nameFor(mission.fromUid)} sent you a mission`, event.params.missionId);
+});
+
+exports.missionUpdated = onDocumentUpdated({ document: 'missions/{missionId}', region }, async event => {
+  const before = event.data?.before.data();
+  const after = event.data?.after.data();
+  if (!after?.pairId || before?.status === after.status) return;
+  const name = await nameFor(after.toUid);
+  const body = after.status === 'started' ? `${name} started: ${after.title}`
+    : after.status === 'done' ? `${name} finished: ${after.title}`
+      : after.status === 'declined' ? `${name} can't do this one` : null;
+  if (body) await notifyUser(after.fromUid, 'Mission update', body, event.params.missionId);
 });

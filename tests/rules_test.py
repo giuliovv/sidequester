@@ -27,11 +27,11 @@ def test_case(name, uid, method, path, expected, resource=None, data=None, mocks
     return name, case
 
 
-def pair_mocks(members):
+def pair_mocks(members, status='active'):
     return [
         {'function': 'exists', 'args': [{'exactValue': PAIR}], 'result': {'value': True}},
         {'function': 'get', 'args': [{'exactValue': PAIR}],
-         'result': {'value': {'data': {'members': members, 'status': 'active'}}}},
+         'result': {'value': {'data': {'members': members, 'status': status}}}},
     ]
 
 
@@ -64,6 +64,23 @@ def main():
                   mocks=pair_mocks(['alice', 'bob'])),
         test_case('outsider cannot start mission', 'eve', 'update', MISSION, 'DENY', resource=mission,
                   data={**mission, 'status': 'started', 'startedAt': '2026-12-09T16:01:00Z'},
+                  mocks=pair_mocks(['alice', 'bob'])),
+        test_case('ended pair cannot create', 'alice', 'create', MISSION, 'DENY', data=mission,
+                  mocks=pair_mocks(['alice', 'bob'], 'ended')),
+        test_case('ended pair cannot start', 'bob', 'update', MISSION, 'DENY', resource=mission,
+                  data={**mission, 'status': 'started', 'startedAt': '2026-12-09T16:01:00Z'},
+                  mocks=pair_mocks(['alice', 'bob'], 'ended')),
+        test_case('recipient can reply after completion', 'bob', 'update', MISSION, 'ALLOW',
+                  resource={**mission, 'status': 'done', 'startedAt': '2026-12-09T16:01:00Z',
+                            'doneAt': '2026-12-09T16:02:00Z'},
+                  data={**mission, 'status': 'done', 'startedAt': '2026-12-09T16:01:00Z',
+                        'doneAt': '2026-12-09T16:02:00Z', 'reply': 'All done'},
+                  mocks=pair_mocks(['alice', 'bob'])),
+        test_case('sender cannot forge completion reply', 'alice', 'update', MISSION, 'DENY',
+                  resource={**mission, 'status': 'done', 'startedAt': '2026-12-09T16:01:00Z',
+                            'doneAt': '2026-12-09T16:02:00Z'},
+                  data={**mission, 'status': 'done', 'startedAt': '2026-12-09T16:01:00Z',
+                        'doneAt': '2026-12-09T16:02:00Z', 'reply': 'All done'},
                   mocks=pair_mocks(['alice', 'bob'])),
         test_case('invite client read denied', 'alice', 'get', '/databases/(default)/documents/invites/code', 'DENY',
                   resource={'code': 'code'}),
