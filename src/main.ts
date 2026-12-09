@@ -3,9 +3,8 @@ import 'leaflet/dist/leaflet.css';
 import './style.css';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import { arrayUnion, collection, deleteDoc, doc, onSnapshot, query, runTransaction, serverTimestamp, setDoc, updateDoc, where, type Unsubscribe } from 'firebase/firestore';
-import { httpsCallable } from 'firebase/functions';
 import { getMessaging, getToken, isSupported, onMessage } from 'firebase/messaging';
-import { app as firebaseApp, auth, db, functions, googleProvider } from './firebase';
+import { app as firebaseApp, auth, db, googleProvider } from './firebase';
 
 type Status = 'sent' | 'started' | 'done' | 'declined';
 type Place = { name: string; lat: number; lng: number };
@@ -17,7 +16,17 @@ type Screen = 'home' | 'invite' | 'accept' | 'compose' | 'received' | 'detail' |
 type OutboxItem = { mission: Omit<Mission, 'createdAt'>; queuedAt: number };
 
 const app = document.querySelector<HTMLDivElement>('#app')!;
-const call = <I, O>(name: string) => httpsCallable<I, O>(functions, name);
+/** Calls the Sidequester API (a Lambda behind /api, see backend/). previewInvite is open; everything else sends the Firebase ID token. */
+const call = <I, O>(name: string) => async (payload: I): Promise<{ data: O }> => {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (auth.currentUser) headers.authorization = `Bearer ${await auth.currentUser.getIdToken()}`;
+  const res = await fetch(`/api/${name}`, { method: 'POST', headers, body: JSON.stringify(payload ?? {}) });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(body?.error?.message || 'Request failed.'), { code: body?.error?.code || 'internal' });
+  return { data: body.data as O };
+};
+/** Tells the server a mission was just sent or changed so it can push the other person. Best effort: the live listeners still update both screens. */
+const announce = (missionId: string) => { void call<{ missionId: string }, unknown>('notify')({ missionId }).catch(() => undefined); };
 const esc = (value: unknown) => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
 const first = (name: string) => name.trim().split(/\s+/)[0] || 'your person';
 const initials = (name: string) => first(name).slice(0, 1).toUpperCase();
@@ -146,6 +155,7 @@ async function flushOutbox(): Promise<void> {
       if (item.mission.pairId !== pairId) continue;
       try {
         await setDoc(doc(db, 'missions', item.mission.id), { ...missionFields(item.mission), createdAt: serverTimestamp() });
+        announce(item.mission.id);
         saveOutbox(outbox().filter(m => m.mission.id !== item.mission.id));
       } catch (error) { console.error('Outbox delivery failed', error); break; }
     }
@@ -327,6 +337,7 @@ async function act(action: string, target: HTMLElement): Promise<void> {
       busy = true;
       try {
         await Promise.race([setDoc(doc(db, 'missions', mission.id), { ...missionFields(mission), createdAt: serverTimestamp() }), new Promise<never>((_, reject) => setTimeout(() => reject(new Error('send timeout')), 8000))]);
+        announce(mission.id);
         draft = { title: '', note: '', place: null }; sendingError = false; go('home'); toast(`Mission sent to ${first(p.name)}.`);
       } catch (error) {
         console.error('Send failed', error); saveOutbox([...outbox(), { mission, queuedAt: Date.now() }]); sendingError = true; render();
@@ -339,6 +350,7 @@ async function act(action: string, target: HTMLElement): Promise<void> {
       const status: Status = action === 'start-mission' ? 'started' : action === 'done-mission' ? 'done' : 'declined';
       busy = true;
       await updateDoc(doc(db, 'missions', m.id), { status, ...(status === 'started' ? { startedAt: serverTimestamp() } : status === 'done' ? { doneAt: serverTimestamp() } : {}) });
+      announce(m.id);
       go(status === 'done' ? 'complete' : status === 'started' ? 'detail' : 'home'); return;
     }
     if (action === 'delete-mission') { const m = selected(); if (m && confirm('Cancel this mission?')) { await deleteDoc(doc(db, 'missions', m.id)); go('home'); } return; }

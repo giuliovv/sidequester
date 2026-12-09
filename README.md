@@ -47,3 +47,11 @@ cd infra && npm ci && npm run deploy
 ```
 
 Live URL: `https://sidequester.aws.giuliovaccari.it`. The CDK stack owns its S3 bucket, CloudFront distribution, and Route 53 records in the existing delegated `aws.giuliovaccari.it` zone. The design is original and uses no Rockstar assets.
+
+## Backend (Lambda, not Cloud Functions)
+
+Pairing, invites and push notifications run as one Lambda (`backend/`, function `sidequester-api`) behind CloudFront at `/api/*` (HTTP API, throttled to 10 req/s). This keeps the Firebase project on the free Spark plan: Auth, Firestore and Cloud Messaging need no billing, only Cloud Functions do. The browser sends its Firebase ID token as a Bearer token. Endpoints (POST): `createInvite`, `previewInvite` (public), `acceptInvite`, `renameSelf`, `endPair`, `notify`. After the browser writes a mission or changes its status it calls `notify`, which re-reads the mission, checks the caller, and sends at most one push per (mission, status) (marker docs in `notifications/`).
+
+The Lambda reaches Firestore and FCM as `sidequester-admin@sidequester-e6740.iam.gserviceaccount.com` through workload identity federation (`backend/wif.json`, no stored key). **The WIF provider `aws-giuliopt/sidequester-ec2` must accept the Lambda's AWS role** (`arn:aws:sts::854656252703:assumed-role/Sidequester-ApiServiceRole1BD550DA-9AkyUHP2AkN9/*`), both in its attribute condition and in the service account's Workload Identity User binding; until it does, every API call fails with "rejected by the attribute condition".
+
+Deploy: `cd infra && npm run deploy` (builds `backend/` first). Rules: `npx firebase-tools deploy --only firestore:rules --project sidequester-e6740`. The earlier `functions/` Cloud Functions were removed.

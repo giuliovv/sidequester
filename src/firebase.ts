@@ -1,7 +1,6 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager } from 'firebase/firestore';
-import { getFunctions } from 'firebase/functions';
 
 // Firebase web config is public. Authorization is enforced by Auth and Firestore rules.
 const app = initializeApp({
@@ -17,5 +16,4 @@ export const db = initializeFirestore(app, {
   localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
 });
 export { app };
-export const functions = getFunctions(app, 'europe-west1');
 export const googleProvider = new GoogleAuthProvider();
