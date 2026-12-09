@@ -53,3 +53,11 @@
 .import-local[hidden] { display: none; }
 @media (max-width: 860px) { .auth-button { max-width: 152px; font-size: 9px; } .sync-note { padding: 0 18px 9px; font-size: 11px; } .import-local { margin-left: 18px; margin-right: 18px; } }
 @media (max-width: 430px) { .brand { font-size: 13px; gap: 6px; } .brand-mark { width: 29px; height: 29px; font-size: 22px; } .auth-button { max-width: 124px; padding: 0 8px; font-size: 8px; } }
+.pairing-panel { margin: 0 26px 16px; padding: 16px; display: grid; gap: 10px; border: 1px solid #f8c7aa; border-radius: 8px; background: #35243d; color: #fff2e3; }
+.pairing-panel:empty { display: none; }
+.pairing-panel strong { font-size: 16px; }
+.pairing-panel p { margin: 0; color: #dbbfcc; font-size: 13px; line-height: 1.4; }
+.pairing-panel input { min-height: 44px; padding: 10px 12px; border: 1px solid #f8c7aa; border-radius: 6px; background: #fff9f0; color: #241626; }
+.pairing-panel button { min-height: 44px; padding: 10px 12px; border: 0; border-radius: 6px; background: #f86f7d; color: #241626; font-weight: 700; }
+.pairing-panel button:disabled { opacity: .5; }
+@media (max-width: 860px) { .pairing-panel { margin-left: 18px; margin-right: 18px; } }

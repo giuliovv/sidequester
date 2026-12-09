@@ -31,6 +31,19 @@ Firebase project: `sidequester-e6740`. The web config in `src/firebase.ts` is pu
 
 The look is an original neon coastal-game aesthetic. It does not use GTA assets or branding.
 
+## Pairing rollout (PR 1)
+
+The pairing foundation adds `users`, `invites`, and `pairs` documents. The existing mission-claim links remain available until the paired mission UI ships. A signed-in person can create a 48-hour, one-use invite; the recipient joins with Google sign-in. Cloud Functions perform the atomic acceptance transaction, and Firestore rules deny browser edits to pair membership. The next PR replaces per-mission sharing with direct paired assignments.
+
+Before testing a merged pairing build, deploy the callable functions and rules to the same Firebase project:
+
+```bash
+cd functions && npm ci && cd ..
+npx firebase-tools deploy --only functions,firestore:rules --project sidequester-e6740
+```
+
+This requires Firebase Functions billing to be enabled. Rules can be checked without publishing them using `GOOGLE_APPLICATION_CREDENTIALS=/home/ubuntu/.config/sidequester/aws-wif.json python3 tests/rules_test.py` from this EC2 (or equivalent Google ADC with Firebase Rules permissions).
+
 ## Deploy
 
 The `Sidequester` CDK stack owns its private S3 bucket, CloudFront distribution, and Route 53 records. It uses the existing `aws.giuliovaccari.it` delegated zone and wildcard certificate. Deploy only through CloudFormation/CDK, never by uploading files manually:

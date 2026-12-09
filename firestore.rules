@@ -1,8 +1,110 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function pairMember(pairId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/pairs/$(pairId))
+        && request.auth.uid in get(/databases/$(database)/documents/pairs/$(pairId)).data.members;
+    }
+    match /users/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow list: if false;
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['displayName', 'photoURL', 'pairId', 'fcmTokens'])
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() <= 60
+        && request.resource.data.pairId == null
+        && request.resource.data.fcmTokens == [];
+      allow update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'photoURL', 'fcmTokens'])
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() <= 60
+        && request.resource.data.fcmTokens is list
+        && request.resource.data.fcmTokens.size() <= 10;
+      allow delete: if false;
+    }
+    match /invites/{inviteId} {
+      allow read, write: if false;
+    }
+    match /pairs/{pairId} {
+      allow get: if pairMember(pairId);
+      allow list, write: if false;
+    }
     match /missions/{missionId} {
-      function signedIn() { return request.auth != null; }
+      function paired() { return resource.data.keys().hasAny(['pairId']); }
+      function pairedReader() {
+        return signedIn() && paired() && pairMember(resource.data.pairId)
+          && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+      }
+      function validPaired() {
+        return request.resource.data.keys().hasOnly([
+          'pairId', 'fromUid', 'toUid', 'title', 'note', 'place', 'status',
+          'createdAt', 'startedAt', 'doneAt', 'reply'
+        ])
+        && request.resource.data.pairId is string
+        && request.resource.data.fromUid is string
+        && request.resource.data.toUid is string
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.title.size() <= 70
+        && request.resource.data.get('note', '') is string
+        && request.resource.data.get('note', '').size() <= 240
+        && request.resource.data.get('reply', '') is string
+        && request.resource.data.get('reply', '').size() <= 240
+        && (!('place' in request.resource.data) || (
+          request.resource.data.place is map
+          && request.resource.data.place.keys().hasAll(['name', 'lat', 'lng'])
+          && request.resource.data.place.keys().hasOnly(['name', 'lat', 'lng'])
+          && request.resource.data.place.name is string
+          && request.resource.data.place.name.size() <= 100
+          && request.resource.data.place.lat is number
+          && request.resource.data.place.lat >= -90
+          && request.resource.data.place.lat <= 90
+          && request.resource.data.place.lng is number
+          && request.resource.data.place.lng >= -180
+          && request.resource.data.place.lng <= 180
+        ))
+        && request.resource.data.status in ['sent', 'started', 'done', 'declined']
+        && request.resource.data.createdAt is timestamp
+        && (request.resource.data.status in ['started', 'done'] || !('startedAt' in request.resource.data))
+        && (request.resource.data.status == 'done' || !('doneAt' in request.resource.data))
+        && (request.resource.data.status == 'done' || !('reply' in request.resource.data))
+        && (!('startedAt' in request.resource.data) || request.resource.data.startedAt is timestamp)
+        && (!('doneAt' in request.resource.data) || request.resource.data.doneAt is timestamp);
+      }
+      function pairedCreate() {
+        return signedIn() && validPaired()
+          && request.resource.data.fromUid == request.auth.uid
+          && request.resource.data.status == 'sent'
+          && !('startedAt' in request.resource.data)
+          && !('doneAt' in request.resource.data)
+          && !('reply' in request.resource.data)
+          && pairMember(request.resource.data.pairId)
+          && get(/databases/$(database)/documents/pairs/$(request.resource.data.pairId)).data.status == 'active'
+          && request.resource.data.toUid in get(/databases/$(database)/documents/pairs/$(request.resource.data.pairId)).data.members
+          && request.resource.data.toUid != request.auth.uid;
+      }
+      function pairedUpdate() {
+        return pairedReader() && validPaired()
+          && request.resource.data.pairId == resource.data.pairId
+          && request.resource.data.fromUid == resource.data.fromUid
+          && request.resource.data.toUid == resource.data.toUid
+          && request.resource.data.createdAt == resource.data.createdAt
+          && (
+            (request.auth.uid == resource.data.fromUid && resource.data.status == 'sent'
+              && request.resource.data.status == 'sent'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['title', 'note', 'place']))
+            || (request.auth.uid == resource.data.toUid && (
+              (resource.data.status == 'sent' && request.resource.data.status in ['started', 'declined']
+                && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'startedAt'])
+                && (request.resource.data.status != 'started' || 'startedAt' in request.resource.data))
+              || (resource.data.status == 'started' && request.resource.data.status == 'done'
+                && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'doneAt', 'reply'])
+                && 'doneAt' in request.resource.data)
+            ))
+          );
+      }
       function owner() { return signedIn() && resource.data.ownerUid == request.auth.uid; }
       function assignee() { return signedIn() && resource.data.assigneeUid == request.auth.uid; }
       function validMission() {
@@ -26,13 +128,13 @@ service cloud.firestore {
         && request.resource.data.ownerUid is string;
       }
       // A random document ID is the invitation secret until a recipient claims it.
-      allow get: if signedIn() && (owner() || assignee() || resource.data.assigneeUid == null);
-      allow list: if owner() || assignee();
-      allow create: if signedIn() && validMission()
+      allow get: if pairedReader() || (signedIn() && !paired() && (owner() || assignee() || resource.data.assigneeUid == null));
+      allow list: if pairedReader() || (!paired() && (owner() || assignee()));
+      allow create: if pairedCreate() || (signedIn() && validMission()
         && request.resource.data.ownerUid == request.auth.uid
         && request.resource.data.assigneeUid == null
-        && request.resource.data.done == false;
-      allow update: if signedIn() && validMission() && (
+        && request.resource.data.done == false);
+      allow update: if pairedUpdate() || (!paired() && signedIn() && validMission() && (
         ((owner() || assignee())
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['done']))
         || (resource.data.assigneeUid == null
@@ -40,8 +142,8 @@ service cloud.firestore {
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['assigneeUid']))
         || (assignee() && request.resource.data.assigneeUid == null
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['assigneeUid']))
-      );
-      allow delete: if owner();
+      ));
+      allow delete: if (pairedReader() && request.auth.uid == resource.data.fromUid && resource.data.status == 'sent') || (!paired() && owner());
     }
   }
 }

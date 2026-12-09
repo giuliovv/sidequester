@@ -3,7 +3,8 @@ import 'leaflet/dist/leaflet.css';
 import './style.css';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import { collection, deleteDoc, doc, onSnapshot, query, runTransaction, setDoc, updateDoc, where, writeBatch, type Unsubscribe } from 'firebase/firestore';
-import { auth, db, googleProvider } from './firebase';
+import { httpsCallable } from 'firebase/functions';
+import { auth, db, functions, googleProvider } from './firebase';
 
 type Kind = 'errand' | 'food' | 'surprise' | 'other';
 type Mission = {
@@ -54,6 +55,7 @@ app.innerHTML = `
       <div class="intro"><p class="intro-kicker">THE CITY'S CALLING</p><h1>Make the<br /> <em>ordinary</em><br /> legendary<span class="title-period">.</span></h1><p class="intro-copy">A grocery run. A surprise coffee. That thing you keep forgetting. Pin it, send it, make it a mission.</p></div>
       <div class="board-heading"><div><span class="eyebrow">ACTIVE MISSIONS</span><strong id="mission-count">00</strong></div><button id="new-mission" class="new-btn" type="button"><span>+</span> NEW MISSION</button></div>
       <div class="sync-note" id="sync-note">Guest missions stay on this device. Sign in to sync and share progress.</div>
+      <div id="pairing-panel" class="pairing-panel" aria-live="polite"></div>
       <button id="import-local" class="import-local" type="button" hidden>MOVE LOCAL MISSIONS TO MY ACCOUNT</button>
       <div class="mission-list" id="mission-list" aria-live="polite"></div>
       <div class="panel-footer"><span>✳</span> AN ORDINARY DAY, BUT BETTER. <span class="footer-version">V 0.1</span></div>
@@ -111,6 +113,119 @@ let draftLocation: L.LatLng | null = null;
 let draftMarker: L.Marker | null = null;
 let markers: L.Marker[] = [];
 let toastTimer: number | undefined;
+let pairId: string | null = null;
+let pairNames: Record<string, string> | null = null;
+let pairUnsubs: Unsubscribe[] = [];
+let createdInvite: { code: string; inviteeLabel: string; expiresAt: string } | null = null;
+let invitePreview: { creatorName: string; inviteeLabel: string; status: string } | null = null;
+const pendingPairCode = location.hash.match(/^#pair=([A-Za-z0-9_-]{32})$/)?.[1] ?? null;
+
+function renderPairing(): void {
+  const panel = document.querySelector<HTMLDivElement>('#pairing-panel')!;
+  panel.replaceChildren();
+  if (!currentUser) return;
+  const heading = document.createElement('strong');
+  const description = document.createElement('p');
+  panel.append(heading, description);
+  if (pairId) {
+    const partnerId = Object.keys(pairNames || {}).find(uid => uid !== currentUser?.uid);
+    const name = partnerId ? pairNames?.[partnerId] : 'your person';
+    heading.textContent = `Paired with ${name || 'your person'}`;
+    description.textContent = 'Your connection is ready. Direct missions arrive in the next update.';
+    return;
+  }
+  if (pendingPairCode) {
+    heading.textContent = invitePreview ? `${invitePreview.creatorName} invited you.` : 'Loading invite...';
+    description.textContent = invitePreview?.status === 'pending'
+      ? 'Join once to share missions directly.' : invitePreview ? `This invite is ${invitePreview.status}.` : '';
+    if (invitePreview?.status !== 'pending') return;
+    const input = document.createElement('input');
+    input.type = 'text'; input.maxLength = 60; input.required = true;
+    input.placeholder = `The name ${invitePreview.creatorName} will see`;
+    input.value = currentUser.displayName || '';
+    input.setAttribute('aria-label', 'Your display name');
+    const join = document.createElement('button');
+    join.type = 'button'; join.textContent = `Join ${invitePreview.creatorName}`;
+    join.addEventListener('click', async () => {
+      join.disabled = true;
+      try {
+        const accept = httpsCallable<{ code: string; displayName: string }, { pairId: string }>(functions, 'acceptInvite');
+        await accept({ code: pendingPairCode, displayName: input.value.trim() });
+        history.replaceState(null, '', location.pathname + location.search);
+        showToast('You are connected.');
+      } catch (error) { console.error('Pairing failed', error); showToast('Could not join. The invite may be expired or already used.'); }
+      finally { join.disabled = false; }
+    });
+    panel.append(input, join);
+    return;
+  }
+  heading.textContent = 'Who are you sending missions to?';
+  if (createdInvite) {
+    description.textContent = `Waiting for ${createdInvite.inviteeLabel} to join. The link works once and expires in 48 hours.`;
+    const url = `${location.origin}${location.pathname}#pair=${createdInvite.code}`;
+    const copy = document.createElement('button'); copy.type = 'button'; copy.textContent = 'Copy invite link';
+    copy.addEventListener('click', () => void navigator.clipboard.writeText(url).then(() => showToast('Invite link copied.')));
+    const share = document.createElement('button'); share.type = 'button'; share.textContent = 'Send invite';
+    share.addEventListener('click', async () => {
+      if (!navigator.share) { await navigator.clipboard.writeText(url); showToast('Invite link copied.'); return; }
+      try { await navigator.share({ title: 'Join me on Sidequester', url }); }
+      catch (error) { if (!(error instanceof DOMException && error.name === 'AbortError')) showToast('Could not share invite.'); }
+    });
+    panel.append(copy, share);
+    return;
+  }
+  description.textContent = 'Invite one person; then send missions without sharing a link each time.';
+  const input = document.createElement('input'); input.type = 'text'; input.maxLength = 60;
+  input.placeholder = 'Their name'; input.setAttribute('aria-label', 'Invitee name');
+  const create = document.createElement('button'); create.type = 'button'; create.textContent = 'Create invite';
+  create.addEventListener('click', async () => {
+    create.disabled = true;
+    try {
+      const call = httpsCallable<{ inviteeLabel: string; displayName: string }, { code: string; expiresAt: string }>(functions, 'createInvite');
+      const response = await call({ inviteeLabel: input.value.trim(), displayName: currentUser?.displayName || 'Someone' });
+      createdInvite = { ...response.data, inviteeLabel: input.value.trim() };
+      renderPairing();
+    } catch (error) { console.error('Invite creation failed', error); showToast('Could not create an invite.'); }
+    finally { create.disabled = false; }
+  });
+  panel.append(input, create);
+}
+
+function subscribePair(uid: string): void {
+  pairUnsubs.forEach(unsub => unsub()); pairUnsubs = [];
+  pairId = null; pairNames = null; renderPairing();
+  pairUnsubs.push(onSnapshot(doc(db, 'users', uid), snapshot => {
+    if (!snapshot.exists()) {
+      const user = auth.currentUser;
+      if (user?.uid === uid) void runTransaction(db, async tx => {
+        const ref = doc(db, 'users', uid);
+        if (!(await tx.get(ref)).exists()) tx.set(ref, {
+          displayName: user.displayName || 'Someone', photoURL: user.photoURL || null,
+          pairId: null, fcmTokens: [],
+        });
+      }).catch(error => console.error('Profile setup failed', error));
+      return;
+    }
+    const nextPairId = snapshot.data()?.pairId || null;
+    if (nextPairId !== pairId) {
+      pairUnsubs.slice(1).forEach(unsub => unsub()); pairUnsubs.length = 1;
+      pairId = nextPairId; pairNames = null;
+      if (pairId) pairUnsubs.push(onSnapshot(doc(db, 'pairs', pairId), pair => {
+        pairNames = pair.data()?.names || null; renderPairing();
+      }, error => console.error('Pair sync failed', error)));
+    }
+    renderPairing();
+  }, error => console.error('Profile sync failed', error)));
+}
+
+async function previewPairInvite(): Promise<void> {
+  if (!pendingPairCode || !currentUser) return;
+  try {
+    const call = httpsCallable<{ code: string }, { creatorName: string; inviteeLabel: string; status: string }>(functions, 'previewInvite');
+    invitePreview = (await call({ code: pendingPairCode })).data;
+  } catch (error) { console.error('Invite preview failed', error); invitePreview = { creatorName: 'Someone', inviteeLabel: '', status: 'unavailable' }; }
+  renderPairing();
+}
 
 function isMission(value: unknown): value is Mission {
   if (!value || typeof value !== 'object') return false;
@@ -498,10 +613,18 @@ onAuthStateChanged(auth, user => {
   document.querySelector<HTMLElement>('#sync-note')!.textContent = user
     ? 'Your missions sync across devices. Share a mission to assign it to another player.'
     : 'Guest missions stay on this device. Sign in to sync and share progress.';
-  if (user) subscribeMissions(user.uid);
+  if (user) {
+    subscribeMissions(user.uid);
+    subscribePair(user.uid);
+    void previewPairInvite();
+  }
   else {
     cloudUnsubs.forEach(unsub => unsub());
     cloudUnsubs = [];
+    pairUnsubs.forEach(unsub => unsub());
+    pairUnsubs = [];
+    pairId = null; pairNames = null; invitePreview = null; createdInvite = null;
+    renderPairing();
     syncError = false;
     missions = loadMissions();
     render();
