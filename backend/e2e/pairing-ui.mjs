@@ -21,6 +21,10 @@ try {
   const code = await new Promise(resolve => child.on('exit', resolve));
   if (code !== 0) process.exitCode = 1;
 } finally {
+  for (const mission of (await db.collection('missions').where('pairId', '==', pairRef.id).get()).docs) {
+    for (const status of ['sent', 'started', 'done', 'declined']) await db.doc(`notifications/${mission.id}_${status}`).delete();
+    await mission.ref.delete();
+  }
   await pairRef.delete();
   for (const uid of uids) {
     await db.doc(`users/${uid}`).delete();

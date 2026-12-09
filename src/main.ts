@@ -102,13 +102,14 @@ function go(next: Screen, id?: string): void {
 }
 function stopListeners(): void { unsubs.forEach(stop => stop()); unsubs = []; owned = []; incoming = []; pair = null; pairId = null; }
 function onSyncError(error: Error): void { console.error('Sync failed', error); syncError = 'Connection lost. Your missions will update when it returns.'; render(); }
-function subscribeMissions(uid: string): void {
+function subscribeMissions(uid: string, activePairId: string): void {
   const ref = collection(db, 'missions');
-  unsubs.push(onSnapshot(query(ref, where('fromUid', '==', uid)), snap => {
+  // Rules must be able to prove membership for every possible query result.
+  unsubs.push(onSnapshot(query(ref, where('pairId', '==', activePairId), where('fromUid', '==', uid)), snap => {
     owned = snap.docs.map(d => ({ ...d.data(), id: d.id }) as Mission);
     syncError = ''; render();
   }, onSyncError));
-  unsubs.push(onSnapshot(query(ref, where('toUid', '==', uid)), snap => {
+  unsubs.push(onSnapshot(query(ref, where('pairId', '==', activePairId), where('toUid', '==', uid)), snap => {
     incoming = snap.docs.map(d => ({ ...d.data(), id: d.id }) as Mission);
     syncError = ''; render();
   }, onSyncError));
@@ -133,7 +134,7 @@ function subscribeProfile(uid: string): void {
           if (pair?.status === 'active' && (screen === 'invite' || screen === 'accept')) screen = 'home';
           render();
         }, onSyncError));
-        subscribeMissions(uid);
+        subscribeMissions(uid, pairId);
       }
     }
     if (profile.pairId && (screen === 'invite' || screen === 'accept')) screen = 'home';
