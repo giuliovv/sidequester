@@ -24,8 +24,12 @@ const requireText = (value, max, field) => {
 };
 
 const profile = (name, photoURL) => ({ displayName: name, photoURL: photoURL || null, pairId: null, fcmTokens: [] });
+function requireAccount(auth) {
+  if (auth.firebase?.sign_in_provider === 'anonymous') throw new ApiError(412, 'sign-in-required', 'Connect Google to send missions.');
+}
 
 async function createInvite(auth, data) {
+  requireAccount(auth);
   const uid = auth.uid;
   const inviteeLabel = requireText(data?.inviteeLabel, 60, 'Invitee name');
   const displayName = requireText(data?.displayName || auth.name, 60, 'Your name');
@@ -63,6 +67,11 @@ async function acceptInvite(auth, data) {
     const inviteSnap = await tx.get(inviteRef);
     if (!inviteSnap.exists) throw new ApiError(404, 'not-found', 'Invite not found.');
     const invite = inviteSnap.data();
+    // A retry from the same recipient may follow a lost HTTP response.
+    if (invite.status === 'accepted' && invite.usedBy === uid && invite.pairId) {
+      const pair = await tx.get(db.doc(`pairs/${invite.pairId}`));
+      if (pair.exists && pair.get('status') === 'active' && pair.get('members').includes(uid)) return { pairId: pair.id };
+    }
     if (invite.status !== 'pending') throw new ApiError(412, 'failed-precondition', 'Invite is already used or revoked.');
     if (invite.expiresAt.toMillis() <= Date.now()) throw new ApiError(412, 'failed-precondition', 'Invite expired.');
     if (invite.createdBy === uid) throw new ApiError(412, 'failed-precondition', 'You cannot accept your own invite.');
@@ -76,8 +85,56 @@ async function acceptInvite(auth, data) {
     tx.update(creatorRef, { pairId: pairRef.id });
     if (recipient.exists) tx.update(recipientRef, { pairId: pairRef.id, displayName });
     else tx.create(recipientRef, { ...profile(displayName, auth.picture), pairId: pairRef.id });
-    tx.update(inviteRef, { status: 'accepted', usedBy: uid });
+    tx.update(inviteRef, { status: 'accepted', usedBy: uid, pairId: pairRef.id });
     return { pairId: pairRef.id };
+  });
+}
+
+async function revokeInvite(auth, data) {
+  const code = requireText(data?.code, 100, 'Invite code');
+  await db.runTransaction(async tx => {
+    const ref = db.doc(`invites/${code}`), invite = await tx.get(ref);
+    if (!invite.exists || invite.get('createdBy') !== auth.uid) throw new ApiError(409, 'permission-denied', 'This invite is not yours.');
+    if (invite.get('status') !== 'pending') throw new ApiError(412, 'failed-precondition', 'Invite is no longer pending.');
+    tx.update(ref, { status: 'revoked' });
+  });
+  return { revoked: true };
+}
+
+// Existing Google accounts cannot be linked to an anonymous UID. Prove ownership
+// of both sessions, then transfer the pair and its missions atomically.
+async function upgradeGuest(auth, data) {
+  if (auth.firebase?.sign_in_provider !== 'anonymous') throw new ApiError(412, 'failed-precondition', 'This session is not a guest.');
+  const token = requireText(data?.accountToken, 10000, 'Google sign-in');
+  let account;
+  try { account = await getAuth(app).verifyIdToken(token, true); }
+  catch { throw new ApiError(401, 'unauthenticated', 'Google sign-in could not be verified.'); }
+  if (account.firebase?.sign_in_provider !== 'google.com' || account.uid === auth.uid) throw new ApiError(412, 'failed-precondition', 'Use a Google account to connect.');
+  return db.runTransaction(async tx => {
+    const guestRef = db.doc(`users/${auth.uid}`), accountRef = db.doc(`users/${account.uid}`);
+    const [guest, target] = await Promise.all([tx.get(guestRef), tx.get(accountRef)]);
+    const pairId = guest.exists ? guest.get('pairId') : null;
+    if (!pairId) throw new ApiError(412, 'failed-precondition', 'Your guest pairing is not available.');
+    if (target.exists && target.get('pairId')) throw new ApiError(412, 'already-paired', 'That Google account is already paired. Your guest missions are still available.');
+    const pairRef = db.doc(`pairs/${pairId}`), pair = await tx.get(pairRef);
+    if (!pair.exists || pair.get('status') !== 'active' || !pair.get('members').includes(auth.uid)) throw new ApiError(412, 'failed-precondition', 'Pairing is not active.');
+    const missions = await tx.get(db.collection('missions').where('pairId', '==', pairId));
+    const invites = await tx.get(db.collection('invites').where('usedBy', '==', auth.uid));
+    if (missions.size + invites.size > 450) throw new ApiError(412, 'failed-precondition', 'This pairing needs help connecting its mission history. Your guest access is unchanged.');
+    const name = guest.get('displayName');
+    const names = { ...pair.get('names'), [account.uid]: name }; delete names[auth.uid];
+    tx.update(pairRef, { members: pair.get('members').map(uid => uid === auth.uid ? account.uid : uid), names });
+    tx.set(accountRef, { ...profile(name, account.picture), pairId,
+      fcmTokens: [...new Set([...(guest.get('fcmTokens') || []), ...(target.exists ? target.get('fcmTokens') || [] : [])])].slice(0, 10) }, { merge: true });
+    tx.update(guestRef, { pairId: null, fcmTokens: [] });
+    for (const mission of missions.docs) {
+      const fields = {};
+      if (mission.get('fromUid') === auth.uid) fields.fromUid = account.uid;
+      if (mission.get('toUid') === auth.uid) fields.toUid = account.uid;
+      if (Object.keys(fields).length) tx.update(mission.ref, fields);
+    }
+    for (const invite of invites.docs) tx.update(invite.ref, { usedBy: account.uid });
+    return { pairId };
   });
 }
 
@@ -154,7 +211,7 @@ async function notify(auth, data) {
   return notifyUser(to, status === 'sent' ? 'New mission' : 'Mission update', body, missionId);
 }
 
-const routes = { createInvite, previewInvite, acceptInvite, renameSelf, endPair, notify };
+const routes = { createInvite, previewInvite, acceptInvite, revokeInvite, upgradeGuest, renameSelf, endPair, notify };
 const PUBLIC = new Set(['previewInvite']);
 
 const reply = (status, payload) => ({ statusCode: status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }, body: JSON.stringify(payload) });

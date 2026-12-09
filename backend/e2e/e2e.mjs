@@ -7,8 +7,9 @@ import { getFirestore } from 'firebase-admin/firestore';
 process.env.GOOGLE_APPLICATION_CREDENTIALS = '/home/ubuntu/.config/sidequester/aws-wif.json';
 const app = initializeApp({ credential: applicationDefault(), projectId: 'sidequester-e6740' });
 const auth = getAuth(app), db = getFirestore(app);
-const KEY = 'AIzaSyALNBeq71tyLK-8rVit7Jpf3s-ntXdYnZ0', API = 'https://sidequester.aws.giuliovaccari.it/api/', FS = 'https://firestore.googleapis.com/v1/projects/sidequester-e6740/databases/(default)/documents';
-const uids = ['e2e-test-A', 'e2e-test-B'];
+const KEY = 'AIzaSyALNBeq71tyLK-8rVit7Jpf3s-ntXdYnZ0', API = process.env.SIDEQUESTER_API_URL || 'https://sidequester.aws.giuliovaccari.it/api/', FS = 'https://firestore.googleapis.com/v1/projects/sidequester-e6740/databases/(default)/documents';
+const suffix = crypto.randomUUID();
+const uids = [`e2e-A-${suffix}`, `e2e-B-${suffix}`, `e2e-C-${suffix}`];
 const results = [];
 const check = (name, ok, extra = '') => { results.push(ok); console.log(ok ? 'PASS' : 'FAIL', name, extra); };
 async function idToken(uid) {
@@ -22,12 +23,19 @@ let pairId, missionId = 'e2e-mission-1';
 try {
   const [ta, tb] = [await idToken(uids[0]), await idToken(uids[1])];
   check('got ID tokens', !!ta && !!tb);
+  const tc = await idToken(uids[2]);
   let r = await call('createInvite', ta, { inviteeLabel: 'Bob', displayName: 'Alice Test' });
+  const revokedCode = r.json.data?.code;
+  check('other user cannot revoke invite', (await call('revokeInvite', tc, { code: revokedCode })).status === 409);
+  check('creator revokes invite', (await call('revokeInvite', ta, { code: revokedCode })).status === 200);
+  check('revoked invite cannot be accepted', (await call('acceptInvite', tb, { code: revokedCode, displayName: 'Bob' })).status === 412);
+  r = await call('createInvite', ta, { inviteeLabel: 'Bob', displayName: 'Alice Test' });
   check('A creates invite', r.status === 200 && r.json.data.code, r.status); const code = r.json.data?.code;
   r = await call('previewInvite', null, { code }); check('preview (no login)', r.json.data?.creatorName === 'Alice Test' && r.json.data.status === 'pending');
   r = await call('acceptInvite', ta, { code, displayName: 'Alice Test' }); check('self-accept rejected', r.status === 412, r.json.error?.message);
   r = await call('acceptInvite', tb, { code, displayName: 'Bob Test' }); check('B accepts', r.status === 200, JSON.stringify(r.json)); pairId = r.json.data?.pairId;
-  r = await call('acceptInvite', tb, { code, displayName: 'Bob Test' }); check('invite is single-use', r.status === 412, r.json.error?.message);
+  r = await call('acceptInvite', tb, { code, displayName: 'Bob Test' }); check('recipient retry is idempotent', r.status === 200 && r.json.data?.pairId === pairId);
+  r = await call('acceptInvite', tc, { code, displayName: 'Other Test' }); check('invite cannot be used by someone else', r.status === 412);
   r = await call('createInvite', tb, { inviteeLabel: 'X', displayName: 'Bob Test' }); check('paired user cannot invite again', r.status === 412);
   // A sends a mission through Firestore with A's own token, so the security rules apply
   let w = await fetch(`${FS}/missions?documentId=${missionId}`, { method: 'POST', headers: { authorization: `Bearer ${ta}`, 'content-type': 'application/json' },
@@ -58,3 +66,4 @@ try {
   } catch (e) { console.log('cleanup issue', e.message); }
 }
 console.log(results.every(Boolean) ? 'ALL PASSED' : 'SOME FAILED', results.filter(Boolean).length + '/' + results.length);
+if (!results.every(Boolean)) process.exitCode = 1;

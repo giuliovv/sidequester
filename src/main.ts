@@ -1,7 +1,8 @@
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import './style.css';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { GoogleAuthProvider, inMemoryPersistence, initializeAuth, linkWithPopup, onAuthStateChanged, signInAnonymously, signInWithCredential, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { deleteApp, initializeApp } from 'firebase/app';
 import { arrayUnion, collection, deleteDoc, doc, onSnapshot, query, runTransaction, serverTimestamp, setDoc, updateDoc, where, type Unsubscribe } from 'firebase/firestore';
 import { getMessaging, getToken, isSupported, onMessage } from 'firebase/messaging';
 import { app as firebaseApp, auth, db, googleProvider } from './firebase';
@@ -33,7 +34,7 @@ const first = (name: string) => name.trim().split(/\s+/)[0] || 'your person';
 const initials = (name: string) => first(name).slice(0, 1).toUpperCase();
 const time = (value?: { toDate(): Date }) => value ? value.toDate().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : 'just now';
 const icon = (title: string) => /milk|coffee|food|grocer|shop/i.test(title) ? '♧' : /bin|trash/i.test(title) ? '▤' : /parcel|package/i.test(title) ? '⬡' : '✦';
-const inviteCode = location.hash.match(/^#pair=([A-Za-z0-9_-]{32})$/)?.[1] || null;
+let inviteCode = location.hash.match(/^#pair=([A-Za-z0-9_-]{32})$/)?.[1] || null;
 
 let user: User | null = null;
 let profile: Profile | null = null;
@@ -60,6 +61,8 @@ let sendingError = false;
 let outboxBusy = false;
 let completedOpen = false;
 let authReady = false;
+let joiningGuest = false;
+let signingIn = false;
 
 function partner(): { uid: string; name: string } | null {
   if (!user || !pair) return null;
@@ -149,13 +152,55 @@ async function loadInvite(): Promise<void> {
   try { preview = (await call<{ code: string }, Invite>('previewInvite')({ code: inviteCode })).data; }
   catch (error) { console.error('Invite preview failed', error); inviteError = 'This invite could not be opened.'; }
   render();
+  void joinAsGuest();
+}
+async function joinAsGuest(): Promise<void> {
+  if (!authReady || !inviteCode || preview?.status !== 'pending' || joiningGuest || inviteError || (user && !user.isAnonymous) || profile?.pairId) return;
+  joiningGuest = true;
+  const code = inviteCode;
+  render();
+  try {
+    if (!auth.currentUser) await signInAnonymously(auth);
+    await call<{ code: string; displayName: string }, { pairId: string }>('acceptInvite')({ code, displayName: preview.inviteeLabel });
+    inviteCode = null;
+    history.replaceState(null, '', location.pathname);
+    screen = 'home';
+  } catch (error) {
+    console.error('Guest invite failed', error);
+    inviteError = error instanceof Error ? error.message : 'Could not open your missions. Please try again.';
+  } finally { joiningGuest = false; render(); }
 }
 async function signIn(): Promise<void> {
-  try { await signInWithPopup(auth, googleProvider); }
-  catch (error) { console.error('Sign-in failed', error); toast('Sign-in failed. Please try again.'); }
+  if (signingIn) return;
+  signingIn = true;
+  try {
+    if (auth.currentUser?.isAnonymous) {
+      try {
+        const result = await linkWithPopup(auth.currentUser, googleProvider);
+        await result.user.getIdToken(true);
+        user = result.user;
+      } catch (error) {
+        if ((error as { code?: string }).code !== 'auth/credential-already-in-use') throw error;
+        const credential = GoogleAuthProvider.credentialFromError(error as Parameters<typeof GoogleAuthProvider.credentialFromError>[0]);
+        if (!credential) throw error;
+        const secondary = initializeApp(firebaseApp.options, `guest-upgrade-${crypto.randomUUID()}`);
+        try {
+          const secondaryAuth = initializeAuth(secondary, { persistence: inMemoryPersistence });
+          const account = await signInWithCredential(secondaryAuth, credential);
+          if (profile?.pairId) await call<{ accountToken: string }, unknown>('upgradeGuest')({ accountToken: await account.user.getIdToken() });
+          await signInWithCredential(auth, credential);
+        } finally { await deleteApp(secondary); }
+      }
+      render();
+      toast('Google connected. You can now send missions too.');
+    } else await signInWithPopup(auth, googleProvider);
+  } catch (error) {
+    console.error('Sign-in failed', error);
+    toast(error instanceof Error ? error.message : 'Sign-in failed. Your guest missions are still available.');
+  } finally { signingIn = false; }
 }
 async function flushOutbox(): Promise<void> {
-  if (!user || !navigator.onLine || outboxBusy) return;
+  if (!user || user.isAnonymous || !navigator.onLine || outboxBusy) return;
   outboxBusy = true;
   try {
     for (const item of outbox()) {
@@ -172,26 +217,32 @@ window.addEventListener('online', () => void flushOutbox());
 window.addEventListener('hashchange', () => {
   const match = location.hash.match(/^#mission=([A-Za-z0-9_-]+)$/);
   if (match) go('received', match[1]);
+  const invite = location.hash.match(/^#pair=([A-Za-z0-9_-]{32})$/);
+  if (invite) {
+    inviteCode = invite[1]; preview = null; inviteError = ''; screen = 'accept';
+    render(); void loadInvite();
+  }
 });
 
 function hero(extra = ''): string {
   return `<div class="hero ${extra}"><div class="brand">SIDEQUESTER</div><div class="hero-road road-a"></div><div class="hero-road road-b"></div><div class="hero-blocks">${Array.from({ length: 22 }, (_, i) => `<i style="--x:${(i * 61 + 13) % 97}%;--y:${(i * 37 + 8) % 89}%;--s:${16 + (i % 4) * 7}px"></i>`).join('')}</div><div class="hero-pin">${initials(profile?.displayName || user?.displayName || 'You')}</div><div class="hero-target">${extra === 'invite-hero' ? '?' : '♥'}</div></div>`;
 }
 function button(label: string, action: string, secondary = false): string { return `<button class="button ${secondary ? 'secondary' : ''}" data-action="${action}">${label}</button>`; }
-function authButton(): string { return user ? '' : button('Continue with Google', 'sign-in'); }
+function authButton(): string { return user && !user.isAnonymous ? '' : button('Continue with Google', 'sign-in'); }
 function loadingView(): string {
   return `<div class="standalone"><div class="page-body" role="status" aria-live="polite"><h1>GETTING YOUR MISSIONS</h1><p>${esc(syncError || 'Connecting you and your person…')}</p></div></div>`;
 }
 function inviteView(): string {
-  if (!user) return `<div class="standalone">${hero('invite-hero')}<div class="page-body"><h1>WHO ARE YOU SENDING MISSIONS TO?</h1><p>Invite one person. Once they join, missions go straight to them.</p>${authButton()}</div></div>`;
+  if (!user || (user.isAnonymous && !pairId)) return `<div class="standalone">${hero('invite-hero')}<div class="page-body"><h1>WHO ARE YOU SENDING MISSIONS TO?</h1><p>Invite one person. Once they join, missions go straight to them.</p>${authButton()}</div></div>`;
   if (pairId) { screen = 'home'; return partner() ? homeView() : loadingView(); }
   const invite = createdInvite;
-  return `<div class="standalone">${hero('invite-hero')}<div class="page-body"><h1>WHO ARE YOU SENDING MISSIONS TO?</h1><p>Invite one person. Once they join, missions go straight to them.</p><label>What do you call them?<input id="invitee-name" maxlength="60" value="${esc(invite?.label || '')}" placeholder="Their name"></label>${invite ? `<div class="invitation"><small>Your invite link</small><strong>${esc(location.origin + '/#pair=' + invite.code)}</strong><div class="button-row">${button('Copy link', 'copy-invite', true)}${button('Send invite', 'share-invite')}</div></div><p class="wait"><span class="diamond">◆</span> Waiting for ${esc(invite.label)} to join.<br><span>The link works once and expires in 48 hours.</span></p>` : button('Create invite', 'create-invite')}</div></div>`;
+  return `<div class="standalone">${hero('invite-hero')}<div class="page-body"><h1>WHO ARE YOU SENDING MISSIONS TO?</h1><p>Invite one person. Once they join, missions go straight to them.</p><label>What do you call them?<input id="invitee-name" maxlength="60" value="${esc(invite?.label || '')}" placeholder="Their name"></label>${invite ? `<div class="invitation"><small>Your invite link</small><strong>${esc(location.origin + '/#pair=' + invite.code)}</strong><div class="button-row">${button('Copy link', 'copy-invite', true)}${button('Send invite', 'share-invite')}</div></div><p class="wait"><span class="diamond">◆</span> Waiting for ${esc(invite.label)} to join.<br><span>The link works once and expires in 48 hours.</span></p><button class="text-button" data-action="revoke-invite">Revoke invite</button>` : button('Create invite', 'create-invite')}</div></div>`;
 }
 function acceptView(): string {
   const name = preview?.creatorName || 'Someone';
+  if ((!preview && !inviteError) || joiningGuest || (preview?.status === 'pending' && (!user || user.isAnonymous) && !inviteError)) return loadingView();
   const error = inviteError || (preview && preview.status !== 'pending' ? `This invite is ${preview.status}.` : '');
-  return `<div class="standalone">${hero('accept-hero')}<div class="page-body"><h1>${esc(name).toUpperCase()} INVITED YOU</h1><p>${esc(name)} sends you small missions. You do them, and ${esc(name)} hears about it.</p>${error ? `<div class="state-card"><h2>${esc(error.toUpperCase())}</h2><p>Invites work once and last 48 hours. Ask ${esc(name)} to send a fresh link.</p>${button(`Copy a message to ${esc(name)}`, 'copy-expired', true)}</div>` : `<div class="sample"><small>What a mission looks like</small><strong>♧ &nbsp; Pick up oat milk on your way home</strong><span>From ${esc(name)}</span></div><label>The name ${esc(name)} will see<input id="join-name" maxlength="60" value="${esc(profile?.displayName || user?.displayName || '')}" placeholder="Your name"></label><div class="bottom-actions">${!user ? authButton() : `<small>Signed in with Google as ${esc(user.email || '')}</small>${button(`JOIN ${esc(name).toUpperCase()}`, 'accept-invite')}`}<small>You can leave the pairing any time in Settings.</small></div>`}</div></div>`;
+  return `<div class="standalone">${hero('accept-hero')}<div class="page-body"><h1>${esc(name).toUpperCase()} INVITED YOU</h1><p>${esc(name)} sends you small missions. You do them, and ${esc(name)} hears about it.</p>${error ? `<div class="state-card"><h2>${esc(error.toUpperCase())}</h2><p>Invites work once and last 48 hours. Ask ${esc(name)} to send a fresh link.</p>${button(`Copy a message to ${esc(name)}`, 'copy-expired', true)}${button('Try again', 'retry-invite', true)}</div>` : `<div class="sample"><small>What a mission looks like</small><strong>♧ &nbsp; Pick up oat milk on your way home</strong><span>From ${esc(name)}</span></div><label>The name ${esc(name)} will see<input id="join-name" maxlength="60" value="${esc(profile?.displayName || user?.displayName || '')}" placeholder="Your name"></label><div class="bottom-actions">${!user ? authButton() : `<small>Signed in with Google as ${esc(user.email || '')}</small>${button(`JOIN ${esc(name).toUpperCase()}`, 'accept-invite')}`}<small>You can leave the pairing any time in Settings.</small></div>`}</div></div>`;
 }
 function missionRow(m: Mission): string {
   const mine = m.toUid === user?.uid;
@@ -210,7 +261,7 @@ function homeView(): string {
   const sent = active.filter(m => m.fromUid === user?.uid);
   const completed = missions.filter(m => m.status === 'done' || m.status === 'declined');
   if (!p) return pairId ? loadingView() : inviteView();
-  return `<div class="home-layout"><div class="home-pane"><header class="pair-header"><span class="avatars"><i>${initials(profile?.displayName || 'You')}</i><i>${initials(p.name)}</i></span><span>Paired with ${esc(first(p.name))}</span><button class="round" data-action="settings" aria-label="Manage pairing">⚙</button></header><div class="home-map">${hero('home-hero')}</div><div class="home-content"><h1>MISSIONS</h1>${syncError ? `<p class="warning">${esc(syncError)}</p>` : ''}${outbox().length ? `<p class="warning">${outbox().length} mission${outbox().length === 1 ? '' : 's'} waiting to send. ${button('Try again', 'retry-outbox', true)}</p>` : ''}<section><h2>FOR YOU</h2>${forYou.length ? forYou.map(missionRow).join('') : `<div class="empty-mini"><strong>Nothing waiting</strong><p>When ${esc(first(p.name))} sends a mission, it lands here. Until then, you could send one back.</p></div>`}</section><section><h2>SENT BY YOU</h2>${sent.length ? sent.map(missionRow).join('') : '<p class="empty-line">No missions sent yet.</p>'}</section><details class="completed" ${completedOpen ? 'open' : ''}><summary>Completed <span>${completed.length}</span></summary>${completed.map(missionRow).join('') || '<p>Nothing completed yet.</p>'}</details></div><div class="sticky-cta">${button(`NEW MISSION FOR ${esc(first(p.name).toUpperCase())}`, 'compose')}</div></div><div class="desktop-map">${hero('desktop-hero')}<div class="desktop-prompt">Select a mission to see its details.</div></div></div>`;
+  return `<div class="home-layout"><div class="home-pane"><header class="pair-header"><span class="avatars"><i>${initials(profile?.displayName || 'You')}</i><i>${initials(p.name)}</i></span><span>Paired with ${esc(first(p.name))}</span><button class="round" data-action="settings" aria-label="Manage pairing">⚙</button></header><div class="home-map">${hero('home-hero')}</div><div class="home-content"><h1>MISSIONS</h1>${syncError ? `<p class="warning">${esc(syncError)}</p>` : ''}${outbox().length ? `<p class="warning">${outbox().length} mission${outbox().length === 1 ? '' : 's'} waiting to send. ${button('Try again', 'retry-outbox', true)}</p>` : ''}<section><h2>FOR YOU</h2>${forYou.length ? forYou.map(missionRow).join('') : `<div class="empty-mini"><strong>Nothing waiting</strong><p>When ${esc(first(p.name))} sends a mission, it lands here. Until then, you could send one back.</p></div>`}</section><section><h2>SENT BY YOU</h2>${sent.length ? sent.map(missionRow).join('') : '<p class="empty-line">No missions sent yet.</p>'}</section><details class="completed" ${completedOpen ? 'open' : ''}><summary>Completed <span>${completed.length}</span></summary>${completed.map(missionRow).join('') || '<p>Nothing completed yet.</p>'}</details></div><div class="sticky-cta">${button(user?.isAnonymous ? `CONNECT GOOGLE TO SEND TO ${esc(first(p.name).toUpperCase())}` : `NEW MISSION FOR ${esc(first(p.name).toUpperCase())}`, 'compose')}</div></div><div class="desktop-map">${hero('desktop-hero')}<div class="desktop-prompt">Select a mission to see its details.</div></div></div>`;
 }
 function composeView(): string {
   const p = partner();
@@ -242,7 +293,7 @@ function completeView(): string {
 }
 function settingsView(): string {
   const p = partner();
-  return `<div class="standalone"><header class="screen-header"><button data-action="home">‹ Back</button></header><div class="page-body"><h1>YOUR PAIRING</h1><p>Paired with ${esc(p?.name || 'your person')}.</p><label>Your name<input id="rename-name" maxlength="60" value="${esc(profile?.displayName || '')}"></label>${button('Save name', 'rename', true)}${button(pushEnabled ? 'Notifications enabled' : 'Enable notifications', 'enable-push', true)}<p class="hint">Notifications are optional. Missions also update live in the app.</p>${button('Leave pairing', 'unpair', true)}<p class="hint">Leaving ends this connection for both of you. Existing missions will no longer appear.</p>${button('Sign out', 'sign-out', true)}</div></div>`;
+  return `<div class="standalone"><header class="screen-header"><button data-action="home">‹ Back</button></header><div class="page-body"><h1>YOUR PAIRING</h1><p>Paired with ${esc(p?.name || 'your person')}.</p>${user?.isAnonymous ? `<p class="hint">Your missions are available on this device. Connect Google to send missions and keep access on other devices.</p>${authButton()}` : ''}<label>Your name<input id="rename-name" maxlength="60" value="${esc(profile?.displayName || '')}"></label>${button('Save name', 'rename', true)}${button(pushEnabled ? 'Notifications enabled' : 'Enable notifications', 'enable-push', true)}<p class="hint">Notifications are optional. Missions also update live in the app.</p>${button('Leave pairing', 'unpair', true)}<p class="hint">Leaving ends this connection for both of you. Existing missions will no longer appear.</p>${button('Sign out', 'sign-out', true)}</div></div>`;
 }
 async function enablePush(): Promise<void> {
   const vapidKey = import.meta.env.VITE_FIREBASE_VAPID_KEY;
@@ -304,9 +355,15 @@ async function act(action: string, target: HTMLElement): Promise<void> {
   const p = partner();
   try {
     if (action === 'sign-in') return void await signIn();
-    if (action === 'sign-out') { await signOut(auth); go('invite'); return; }
+    if (action === 'sign-out') {
+      if (user?.isAnonymous && !confirm('Signing out removes guest access from this browser. Connect Google first to keep access. Sign out anyway?')) return;
+      await signOut(auth); go('invite'); return;
+    }
     if (action === 'home') { sendingError = false; go('home'); return; }
-    if (action === 'compose') { go('compose'); return; }
+    if (action === 'compose') {
+      if (user?.isAnonymous) { await signIn(); if (auth.currentUser?.isAnonymous) return; }
+      go('compose'); return;
+    }
     if (action === 'settings') { go('settings'); return; }
     if (action === 'enable-push') { await enablePush(); return; }
     if (action === 'pick-place') { go('pick-place'); return; }
@@ -341,6 +398,7 @@ async function act(action: string, target: HTMLElement): Promise<void> {
       draft.place = { name, lat: picked.lat, lng: picked.lng }; go('compose'); return;
     }
     if (action === 'create-invite') {
+      if (user?.isAnonymous) { await signIn(); return; }
       const label = document.querySelector<HTMLInputElement>('#invitee-name')?.value.trim();
       if (!label) { toast('Enter their name first.'); return; }
       busy = true;
@@ -356,14 +414,22 @@ async function act(action: string, target: HTMLElement): Promise<void> {
       return;
     }
     if (action === 'copy-expired') { await navigator.clipboard.writeText(`Could you send me a fresh Sidequester invite?`); toast('Message copied.'); return; }
+    if (action === 'retry-invite') { inviteError = ''; await loadInvite(); return; }
+    if (action === 'revoke-invite') {
+      if (!createdInvite) return;
+      await call<{ code: string }, unknown>('revokeInvite')({ code: createdInvite.code });
+      createdInvite = null; localStorage.removeItem(inviteKey()); render(); return;
+    }
     if (action === 'accept-invite') {
       const name = document.querySelector<HTMLInputElement>('#join-name')?.value.trim();
       if (!inviteCode || !name) { toast('Enter your name first.'); return; }
       busy = true;
       await call<{ code: string; displayName: string }, { pairId: string }>('acceptInvite')({ code: inviteCode, displayName: name });
+      inviteCode = null;
       history.replaceState(null, '', location.pathname); go('home'); toast('You are connected.'); return;
     }
     if (action === 'send-mission') {
+      if (user?.isAnonymous) { await signIn(); return; }
       const title = draft.title.trim();
       if (!title || !p || !pairId || !user) { toast(title ? 'Your pairing is not ready.' : 'Add a mission title.'); return; }
       const mission: Omit<Mission, 'createdAt'> = { id: crypto.randomUUID(), pairId, fromUid: user.uid, toUid: p.uid, title, status: 'sent' };
@@ -419,6 +485,7 @@ onAuthStateChanged(auth, current => {
   else if (!inviteCode) screen = 'invite';
   render();
   if (current) void flushOutbox();
+  void joinAsGuest();
 }, onSyncError);
 void loadInvite();
 if (location.hash.startsWith('#mission=')) { screen = 'received'; selectedId = location.hash.slice(9); }

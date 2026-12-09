@@ -2,6 +2,9 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     function signedIn() { return request.auth != null; }
+    function canSend() {
+      return signedIn() && request.auth.token.get('firebase', {}).get('sign_in_provider', '') != 'anonymous';
+    }
     function pairMember(pairId) {
       return signedIn()
         && exists(/databases/$(database)/documents/pairs/$(pairId))
@@ -74,7 +77,7 @@ service cloud.firestore {
         && (!('doneAt' in request.resource.data) || request.resource.data.doneAt is timestamp);
       }
       function pairedCreate() {
-        return signedIn() && validPaired()
+        return canSend() && validPaired()
           && request.resource.data.fromUid == request.auth.uid
           && request.resource.data.status == 'sent'
           && !('startedAt' in request.resource.data)
@@ -133,7 +136,7 @@ service cloud.firestore {
       // A random document ID is the invitation secret until a recipient claims it.
       allow get: if pairedReader() || (signedIn() && !paired() && (owner() || assignee() || resource.data.assigneeUid == null));
       allow list: if pairedReader() || (!paired() && (owner() || assignee()));
-      allow create: if pairedCreate() || (signedIn() && validMission()
+      allow create: if pairedCreate() || (canSend() && validMission()
         && request.resource.data.ownerUid == request.auth.uid
         && request.resource.data.assigneeUid == null
         && request.resource.data.done == false);

@@ -15,8 +15,8 @@ PAIR = '/databases/(default)/documents/pairs/pair-a'
 MISSION = '/databases/(default)/documents/missions/mission-a'
 
 
-def test_case(name, uid, method, path, expected, resource=None, data=None, mocks=None):
-    request = {'path': path, 'method': method, 'auth': {'uid': uid, 'token': {}}}
+def test_case(name, uid, method, path, expected, resource=None, data=None, mocks=None, provider='google.com'):
+    request = {'path': path, 'method': method, 'auth': {'uid': uid, 'token': {'firebase': {'sign_in_provider': provider}}}}
     if data is not None:
         request['resource'] = {'data': data}
     case = {'expectation': expected, 'request': request}
@@ -59,6 +59,18 @@ def main():
         test_case('recipient starts mission', 'bob', 'update', MISSION, 'ALLOW', resource=mission,
                   data={**mission, 'status': 'started', 'startedAt': '2026-12-09T16:01:00Z'},
                   mocks=pair_mocks(['alice', 'bob'])),
+        test_case('guest member reads mission', 'bob', 'get', MISSION, 'ALLOW', resource=mission,
+                  mocks=pair_mocks(['alice', 'bob']), provider='anonymous'),
+        test_case('guest cannot send mission', 'alice', 'create', MISSION, 'DENY', data=mission,
+                  mocks=pair_mocks(['alice', 'bob']), provider='anonymous'),
+        test_case('guest can start received mission', 'bob', 'update', MISSION, 'ALLOW', resource=mission,
+                  data={**mission, 'status': 'started', 'startedAt': '2026-12-09T16:01:00Z'},
+                  mocks=pair_mocks(['alice', 'bob']), provider='anonymous'),
+        test_case('guest can finish received mission', 'bob', 'update', MISSION, 'ALLOW',
+                  resource={**mission, 'status': 'started', 'startedAt': '2026-12-09T16:01:00Z'},
+                  data={**mission, 'status': 'done', 'startedAt': '2026-12-09T16:01:00Z',
+                        'doneAt': '2026-12-09T16:02:00Z'},
+                  mocks=pair_mocks(['alice', 'bob']), provider='anonymous'),
         test_case('sender cannot start mission', 'alice', 'update', MISSION, 'DENY', resource=mission,
                   data={**mission, 'status': 'started', 'startedAt': '2026-12-09T16:01:00Z'},
                   mocks=pair_mocks(['alice', 'bob'])),

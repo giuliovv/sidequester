@@ -1,57 +1,58 @@
 # Sidequester
 
-A two-person missions app. Pair once, then send everyday missions directly to each other. No accounts beyond Google sign-in, no score, streaks, or points. A mission needs only a title; place and note are optional.
+A mobile-first app for sending small real-life missions to your person. Pair once, send directly, and see progress live. No score, streaks, points, or opening-hours data.
 
-## Local development
+## Guest recipients
+
+1. The sender signs in with Google and creates a one-use invite (48-hour expiry).
+2. Opening it automatically creates a Firebase anonymous session and joins the pair using the sender's chosen name. No login screen or Google account is needed.
+3. Guests can read, start, complete, decline, reply to, and receive live updates about their missions. Access persists in that browser.
+4. Sending missions or inviting someone requires connecting Google. This is enforced by Firestore rules and the API, as well as the UI.
+5. Connecting a new Google account links it to the same UID. If the Google account already exists and is unpaired, the API verifies both identities and transfers the pair and mission history in one transaction. An already-paired target is rejected without changing guest access. Existing-account transfers currently cap history at 450 mission/invite documents to keep the transaction bounded.
+
+Accepted invites cannot be reused by another browser. A retry by the same recipient is safe. Pending invites can be revoked; leaving a pairing ends it for both people. Guests should connect Google before clearing browser data, signing out, or moving to another device.
+
+## Run
 
 ```bash
 npm ci
 npm run dev
 ```
 
-Firebase project: `sidequester-e6740`. The web config in `src/firebase.ts` is public; Auth, Firestore rules, and callable functions enforce access. Google sign-in must be enabled, and the local or deployed hostname must be in Firebase Auth's authorized domains.
+The Vite frontend uses Firebase Auth and Firestore (`sidequester-e6740`). Firebase Google and anonymous providers must be enabled; the live/local hostnames must be authorized for Google sign-in. Browser config is public; no Admin credentials are shipped.
 
-## Flow and data
+Pairing, invites, account upgrades, and push run in **one AWS Lambda**, `sidequester-api`, behind CloudFront `/api/*`. There are no Firebase Cloud Functions; Firebase stays on Spark. Lambda accesses Google with AWS workload identity federation (`backend/wif.json`), without a private key. POST endpoints use Firebase Bearer tokens: `createInvite`, `previewInvite` (public), `acceptInvite`, `revokeInvite`, `upgradeGuest`, `renameSelf`, `endPair`, `notify`.
 
-- `users/{uid}` stores display name, photo URL, one `pairId`, and optional FCM tokens.
-- `invites/{code}` is a 48-hour single-use invite. `createInvite`, `previewInvite`, and `acceptInvite` are callable Cloud Functions. Acceptance uses a Firestore transaction so one user cannot join two pairs.
-- `pairs/{id}` has exactly two members. The browser cannot change membership. `endPair` ends the pair for both people; `renameSelf` updates both the profile and pair display name.
-- `missions/{id}` belongs to a pair. The sender creates and may edit/cancel only while `sent`; only the recipient can start, finish, decline, or reply to a completed mission. Real-time listeners update both sides. Firestore persistence and a local outbox cover offline sends. The outbox uses stable document IDs so a retry cannot create a duplicate mission.
-- Legacy claim-link rules remain temporarily for previously shared links; the new UI does not create them.
-- A paired mission with a place shows an OpenStreetMap/Leaflet map and an Open in Maps link. Walking time is a straight-line estimate from optional browser geolocation, not a routed ETA. No opening-hours data is shown.
+`users`, `pairs`, `invites`, and `missions` hold the state; only pair members can read their missions. Membership changes go through the API. Queries include the active pair ID. Real-time listeners update both screens; Firestore persistence and a local outbox handle offline sends. Stable mission IDs prevent duplicate documents on retry. Legacy claim-link rules remain temporarily.
+
+Maps use Leaflet/OpenStreetMap, default to London, and offer optional browser location. Walking time is a straight-line estimate; Open in Maps opens real directions. No Rockstar assets are used.
 
 ## Notifications
 
-Cloud Functions send FCM on mission creation and on started, done, or declined transitions. In Settings, Enable notifications asks for browser permission and registers a Web Push token. Set `VITE_FIREBASE_VAPID_KEY` from Firebase Console > Project Settings > Cloud Messaging > Web Push certificates (see `.env.example`). This public key can be set at build time. Push is optional; real-time listeners still show every change without it. The service worker is `public/firebase-messaging-sw.js`.
+The browser calls `/api/notify` after a mission write. The Lambda reads the stored mission, checks the caller and sends at most once per mission/status using `notifications/` markers. In-app listeners work independently of push. For optional web push, set the public `VITE_FIREBASE_VAPID_KEY` from Firebase Console > Cloud Messaging > Web Push certificates, then rebuild. Users opt in from Settings.
 
-## Checks and deploy
+## Checks
 
 ```bash
 npm run build
-node --check functions/index.js
+node --check backend/index.mjs
 GOOGLE_APPLICATION_CREDENTIALS=/path/to/aws-wif.json python3 tests/rules_test.py
+node backend/e2e/guest-upgrade.mjs
+node backend/e2e/e2e.mjs
 ```
 
-The rules test uses Firebase's non-publishing Rules Test API. To deploy backend first (requires Firebase Functions billing and Google deploy IAM):
+The rules suite uses Google's non-publishing test API. The upgrade test mocks verified Auth identities and exercises real Firestore transactions. `e2e.mjs` targets the deployed API. Tests create temporary data and clean it up.
+
+For browser tests, start `node backend/e2e/ui-server.mjs` (local Vite/API against real Firebase), then run `node backend/e2e/guest-ui.mjs` and `node backend/e2e/pairing-ui.mjs`. These require Python Playwright/Chromium; `CHROMIUM_PATH` can override the EC2 browser path. Guest tests exercise real anonymous authentication and security rules. The separate pairing browser test stubs push only.
+
+## Deploy
+
+Enable anonymous Auth and publish the checked rules using Google ADC (on this EC2 the WIF file is `/home/ubuntu/.config/sidequester/aws-wif.json`):
 
 ```bash
-cd functions && npm ci && cd ..
-GOOGLE_APPLICATION_CREDENTIALS=/path/to/aws-wif.json npx firebase-tools deploy --only functions,firestore:rules --project sidequester-e6740
-```
-
-After backend succeeds, deploy the static frontend through the `Sidequester` CDK/CloudFormation stack, not manual S3 upload:
-
-```bash
-npm ci && npm run build
+GOOGLE_APPLICATION_CREDENTIALS=/path/to/aws-wif.json python3 infra/scripts/configure-firebase.py
+npm run build
 cd infra && npm ci && npm run deploy
 ```
 
-Live URL: `https://sidequester.aws.giuliovaccari.it`. The CDK stack owns its S3 bucket, CloudFront distribution, and Route 53 records in the existing delegated `aws.giuliovaccari.it` zone. The design is original and uses no Rockstar assets.
-
-## Backend (Lambda, not Cloud Functions)
-
-Pairing, invites and push notifications run as one Lambda (`backend/`, function `sidequester-api`) behind CloudFront at `/api/*` (HTTP API, throttled to 10 req/s). This keeps the Firebase project on the free Spark plan: Auth, Firestore and Cloud Messaging need no billing, only Cloud Functions do. The browser sends its Firebase ID token as a Bearer token. Endpoints (POST): `createInvite`, `previewInvite` (public), `acceptInvite`, `renameSelf`, `endPair`, `notify`. After the browser writes a mission or changes its status it calls `notify`, which re-reads the mission, checks the caller, and sends at most one push per (mission, status) (marker docs in `notifications/`).
-
-The Lambda reaches Firestore and FCM as `sidequester-admin@sidequester-e6740.iam.gserviceaccount.com` through workload identity federation (`backend/wif.json`, no stored key). **The WIF provider `aws-giuliopt/sidequester-ec2` must accept the Lambda's AWS role** (`arn:aws:sts::854656252703:assumed-role/Sidequester-ApiServiceRole1BD550DA-9AkyUHP2AkN9/*`), both in its attribute condition and in the service account's Workload Identity User binding; until it does, every API call fails with "rejected by the attribute condition".
-
-Deploy: `cd infra && npm run deploy` (builds `backend/` first). Rules: `npx firebase-tools deploy --only firestore:rules --project sidequester-e6740`. The earlier `functions/` Cloud Functions were removed.
+The `Sidequester` CDK/CloudFormation stack owns Lambda/API Gateway (10 requests/sec), S3, CloudFront, and DNS at **https://sidequester.aws.giuliovaccari.it**. Deploy through CDK. The Google WIF provider `aws-giuliopt/sidequester-ec2` and service-account bindings must admit the Lambda role. No Cloud Functions or paid Firebase plan is required.
