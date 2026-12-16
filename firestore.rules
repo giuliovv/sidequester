@@ -152,5 +152,13 @@ service cloud.firestore {
       allow delete: if (pairedReader() && request.auth.uid == resource.data.fromUid && resource.data.status == 'sent'
         && get(/databases/$(database)/documents/pairs/$(resource.data.pairId)).data.status == 'active') || (!paired() && owner());
     }
+
+    // Cloud SLAM capture app (app.valid.company, repo giuliovv/cloud_slam): a signed-in Google user may read ONLY their own allowlist
+    // document, and only if it exists. No client can write it; people are added with scripts/allow_email.py in that repo (admin access).
+    // The app's upload API checks this document with the user's own ID token, so it needs no Google credentials of its own.
+    match /cloudslam_users/{email} {
+      allow get: if request.auth != null && request.auth.token.email_verified == true && request.auth.token.email == email;
+      allow list, create, update, delete: if false;
+    }
   }
 }
